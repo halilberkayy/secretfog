@@ -131,7 +131,7 @@ test('a failed mktemp is tried again, a failed command is masked like any other,
   on('command.run', () => ({ text: '' }))
   on('tool.call', () => tool() as never)
 
-  await $.command.run({ command: 'vault', args: 'MY_KEY' } as never)
+  await $.command.run({ command: 'vault', origin: { kind: 'composer' }, args: 'MY_KEY --host example.com' } as never)
   const t = tag('MY_KEY')
 
   // The folder could not be made: the call is refused, and the next one tries again.
@@ -145,6 +145,6 @@ test('a failed mktemp is tried again, a failed command is masked like any other,
   expect(JSON.stringify(failed.result)).not.toContain(V)
   expect(JSON.stringify(failed.result)).toContain(t)
 
-  await $.command.run({ command: 'vault', args: 'CLEAR' } as never)
-  expect((await $.command.run({ command: 'vault', args: '' } as never)).text).toContain('The vault is empty')
+  await $.command.run({ command: 'vault', origin: { kind: 'composer' }, args: 'CLEAR' } as never)
+  expect((await $.command.run({ command: 'vault', origin: { kind: 'composer' }, args: '' } as never)).text).toContain('The vault is empty')
 })

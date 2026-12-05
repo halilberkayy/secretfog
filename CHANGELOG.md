@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-05
+
+### Security
+
+- Each key is bound to the hosts it may be sent to. A Bash command that opens a tag runs only when every host it reaches is on that key's list; otherwise it is refused before the value is written to its file, with a message naming the key, the host and the `/vault` command that would allow it. Before, a prompt injection could get a tagged key sent to any host, and in a mode that skips the permission prompt nothing stopped it.
+- Hosts are read from URLs anywhere in the command and from the arguments of `curl`, `wget`, HTTPie, `ssh`, `scp`, `sftp`, `rsync`, `git`, `nc`, `openssl s_client`, the database clients and `docker login`, plus the fixed hosts of `gh`, `vercel`, `aws` and other CLIs. Subshells, substitutions, wrappers, `VAR=` prefixes, `export`, proxy variables and `/dev/tcp` redirections are looked into.
+- A command whose hosts cannot be read from its text is refused: `eval`, interpreters and pipes into them, a variable or substitution in place of a host or program, encoders (`base64`, `xxd`, `tr`, `cut`, ...), `${VAR:...}` expansions, options that reroute the connection (`curl -K`, `--resolve`, `--connect-to`, `--location-trusted`, `ssh -o ProxyCommand`, `git -c core.sshCommand`, `git config url.*`, `rsync -e`, `LD_PRELOAD=`, `HOSTALIASES=`), a program run by path outside the system folders, and any program secretfog does not know.
+- Value files exist only while the command that uses them runs. Each tagged command gets a folder of its own with a random name, and the folder is deleted as soon as the command returns, whether it succeeded, failed or was refused. A tagged command that would keep running in the background (`&`, `nohup`, `setsid`, `disown`, `run_in_background`) is refused. Before, value files stayed in the temp folder until the session ended, where any later command could read them.
+- Any Bash command, tagged or not, that could reach the folder the values are kept in is refused: one that names it, globs, lists or searches the temp folder or a folder above it (also through `/private`, `~`, `$HOME`, `..`), reaches it through a variable, a substitution or `mktemp`/`dirname`, asks for the temp folder from code, or searches the whole disk (`locate`, `mdfind`). A specific file in the temp folder is still fine.
+- Only the user can store a key or change its hosts: `/vault NAME` and `/vault NAME --host` are refused when the run was not typed at the prompt (or sent through Remote Control or the SDK host).
+
+### Added
+
+- Default hosts for every built-in key type (`api.anthropic.com` for Anthropic keys, `api.openai.com` for OpenAI, `api.github.com` and `github.com` for GitHub tokens, `api.stripe.com` for Stripe, and so on). A password found in a URL, and a value that is itself a URL, are bound to that URL's host. Keys of unknown type start with no host.
+- `/vault NAME --host a.com[,b.com]` adds hosts; `/vault NAME --hosts a.com,b.com` replaces the list (`none` empties it); `*.example.com` covers subdomains; `*` lifts the check for that key.
+- `/vault` and the system prompt note list each key's hosts.
+
+### Changed
+
+- The README's security model says what host binding and the folder guard now prevent and what they do not: a host on the list that passes the key on, configuration outside the command (`~/.curlrc`, `~/.ssh/config`, git config, a proxy in the shell profile), and partial values printed to the output.
+- `/vault forget` no longer deletes files: there are none between commands.
+- 99 tests (was 77).
+
 ## [1.0.1] - 2026-12-05
 
 ### Security
@@ -30,5 +53,6 @@ First public release.
 - The Turkish tag of earlier private versions still opens.
 - Test suite (67 tests) run by `claude plugin test`, and CI on Ubuntu and macOS.
 
+[1.1.0]: https://github.com/halilberkayy/secretfog/releases/tag/v1.1.0
 [1.0.1]: https://github.com/halilberkayy/secretfog/releases/tag/v1.0.1
 [1.0.0]: https://github.com/halilberkayy/secretfog/releases/tag/v1.0.0

@@ -33,16 +33,22 @@ claude --plugin-dir .
 | `hooks/mask.ts` | Detection rules |
 | `hooks/vault.ts` | The vault, tag parsing, secret-file rules, shell quoting |
 | `hooks/clipboard.ts` | Clipboard readers per platform |
+| `hooks/hosts.ts` | Which hosts a shell command reaches, and host list matching |
+| `hooks/guard.ts` | Refuses commands that could reach the value folder |
 | `tests/` | Tests run by `claude plugin test` |
 
 ## Adding a key format
 
-1. Add a rule to `LIVE_KEYS` in `hooks/mask.ts` with the variable name people use for it.
+1. Add a rule to `LIVE_KEYS` in `hooks/mask.ts` with the variable name people use for it and the hosts its service takes it at (`hosts: []` if it is never sent anywhere).
 2. Add a fake sample to `SAMPLES` in `tests/patterns.test.ts` (the suite fails if a rule has no sample).
-3. Add it to the table in the README.
+3. Add it to both tables in the README (what it detects, and where a key may be sent).
 
 ## Pull requests
 
 - Keep each pull request to one change, with tests.
 - Run `claude plugin test .` before pushing; CI runs the same on Ubuntu and macOS.
 - Add a line to `CHANGELOG.md` under an `Unreleased` heading.
+
+## Changing the host reader or the folder guard
+
+`hooks/hosts.ts` and `hooks/guard.ts` must fail closed: when either cannot tell whether a command is safe (where it connects, or whether it can reach the value folder), the command is refused. A new tool goes in only with its options read the way the tool reads them, and with tests (`tests/hosts.test.ts`, `tests/guard.test.ts`) for both a command it allows and one it must refuse.

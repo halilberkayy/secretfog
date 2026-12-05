@@ -30,8 +30,8 @@ function host(on: Parameters<TestBody>[1], platform: string, programs: Record<st
   return tried
 }
 
-const store = async ($: Parameters<TestBody>[0]) => (await $.command.run({ command: 'vault', args: 'MY_KEY' } as never)).text ?? ''
-const vaultList = async ($: Parameters<TestBody>[0]) => (await $.command.run({ command: 'vault', args: '' } as never)).text ?? ''
+const store = async ($: Parameters<TestBody>[0]) => (await $.command.run({ command: 'vault', origin: { kind: 'composer' }, args: 'MY_KEY' } as never)).text ?? ''
+const vaultList = async ($: Parameters<TestBody>[0]) => (await $.command.run({ command: 'vault', origin: { kind: 'composer' }, args: '' } as never)).text ?? ''
 const ok = (stdout: string) => ({ exitCode: 0, stdout })
 
 test('readers: the programs tried per platform, in order', () => {

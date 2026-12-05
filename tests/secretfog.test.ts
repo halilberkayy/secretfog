@@ -3,6 +3,7 @@ import type { TestBody } from 'claude-code/testing'
 
 import { mask } from '../hooks/mask'
 import { Vault, placeInShell, tag } from '../hooks/vault'
+import { CALL_FILE, DIR, type Run, paste, refusal, rig, writtenFor } from './helpers'
 
 // Built at run time so this file holds no key-shaped literal itself.
 const KEY = 'sk-' + 'ant-' + 'api03-' + 'A'.repeat(40)
@@ -11,61 +12,6 @@ const GEMINI = 'q7Rk2' + 'x9Lm4' + 'Vt8Wn3Zp'
 // The tag of earlier versions, built in pieces for the same reason.
 const oldTag = (name: string) => '«s' + 'ır:' + name + '»'
 
-const DIR = '/tmp/claude-secretfog.TEST1234'
-type Run = { argv: readonly string[]; init?: { stdin?: string } }
-type Call = Record<string, string>
-
-function out(stdout: string) {
-  return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
-}
-
-// Everything beneath the plugin a test needs, registered before the first
-// call on $: the host's TMPDIR and platform, mktemp, the 0600 writes and the
-// clipboard, the tool itself (answering through `tool`), and what a prompt became.
-function rig(on: Parameters<TestBody>[1]) {
-  const r = {
-    files: new Map<string, string>(),
-    calls: [] as Call[],
-    prompt: '',
-    clipboard: '',
-    removed: [] as string[],
-    runs: [] as Run[],
-    tool: (_e: Call): unknown => ({ result: { stdout: '', stderr: '' } }),
-  }
-  on('ui.toast', () => ({ value: undefined }) as never)
-  on('env.get', () => ({ value: '/tmp/' }) as never)
-  on('session.info', () => ({ value: { platform: 'macos' } }) as never)
-  on('process.run', (_$, e: Run) => {
-    r.runs.push(e)
-    if (e.argv[0] === '/usr/bin/pbpaste') return out(r.clipboard) as never
-    if (e.argv[0] === '/usr/bin/mktemp') return out(`${DIR}\n`) as never
-    if (e.argv[0] === '/bin/sh') r.files.set(e.argv[4] as string, e.init?.stdin ?? '')
-    if (e.argv[0] === '/bin/rm') {
-      const target = e.argv[e.argv.length - 1] as string
-      r.removed.push(target)
-      for (const f of [...r.files.keys()]) if (f === target || f.startsWith(`${target}/`)) r.files.delete(f)
-    }
-    return out('') as never
-  })
-  on('prompt.submit', (_$, e) => {
-    r.prompt = e.text
-    return { text: e.text } as never
-  })
-  on('command.run', () => ({ text: '' }))
-  on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'hi', scope: 'shared' }] }) as never)
-  on('tool.call', (_$, e) => {
-    r.calls.push(e as never)
-    return r.tool(e as never) as never
-  })
-  return r
-}
-
-async function paste($: Parameters<TestBody>[0], r: ReturnType<typeof rig>, text: string) {
-  await $.prompt.submit({ text } as never).catch(() => undefined)
-  return r.prompt
-}
-
-const refusal = (ran: { deny?: string; text?: string }) => ran.deny ?? ran.text ?? ''
 
 test('tool output: live keys, .env values and credentialed URLs become tags, code does not', async ($, on) => {
   const r = rig(on)
@@ -135,12 +81,16 @@ test('a tag in a Bash command is read from a 0600 file, never typed into the lin
   await paste($, r, `key: ${KEY}`)
   r.tool = () => ({ result: { stdout: `echoed ${KEY}`, stderr: '' } })
 
-  const ran = await $.tool.call({ tool: 'Bash', command: `curl -H "x-api-key: ${tag('ANTHROPIC_API_KEY')}" https://api.example.com` })
+  const ran = await $.tool.call({ tool: 'Bash', command: `curl -H "x-api-key: ${tag('ANTHROPIC_API_KEY')}" https://api.anthropic.com` })
 
   const command = r.calls[0]?.command ?? ''
-  expect(command).toBe(`curl -H "x-api-key: $(cat '${DIR}/ANTHROPIC_API_KEY')" https://api.example.com`)
+  const file = writtenFor(r, 'ANTHROPIC_API_KEY')
+  expect(file?.path).toMatch(CALL_FILE('ANTHROPIC_API_KEY'))
+  expect(file?.value).toBe(KEY)
+  expect(command).toBe(`curl -H "x-api-key: $(cat '${file?.path}')" https://api.anthropic.com`)
   expect(command).not.toContain(KEY)
-  expect(r.files.get(`${DIR}/ANTHROPIC_API_KEY`)).toBe(KEY)
+  // The file was gone as soon as the command returned.
+  expect(r.files.size).toBe(0)
   expect((ran.result as { stdout: string }).stdout).toBe(`echoed ${tag('ANTHROPIC_API_KEY')}`)
 })
 
@@ -197,16 +147,21 @@ test('/vault NAME takes the value from the clipboard', async ($, on) => {
   const r = rig(on)
   r.clipboard = `${GEMINI}\n`
 
-  const added = await $.command.run({ command: 'vault', args: 'gemini_api_key' } as never)
+  const added = await $.command.run({ command: 'vault', origin: { kind: 'composer' }, args: 'gemini_api_key' } as never)
   expect(added.text).toContain(tag('GEMINI_API_KEY'))
   expect(added.text).not.toContain(GEMINI)
 
+  // vercel sends it to api.vercel.com, which the user adds to its hosts first.
+  const bound = await $.command.run({ command: 'vault', origin: { kind: 'composer' }, args: 'GEMINI_API_KEY --host api.vercel.com' } as never)
+  expect(bound.text).toContain('api.vercel.com')
   await $.tool.call({ tool: 'Bash', command: `printf %s '${tag('GEMINI_API_KEY')}' | vercel env add GEMINI_API_KEY production` })
-  expect(r.calls[0]?.command).toBe(`printf %s ''"$(cat '${DIR}/GEMINI_API_KEY')"'' | vercel env add GEMINI_API_KEY production`)
-  expect(r.files.get(`${DIR}/GEMINI_API_KEY`)).toBe(GEMINI)
+  const file = writtenFor(r, 'GEMINI_API_KEY')
+  expect(r.calls[0]?.command).toBe(`printf %s ''"$(cat '${file?.path}')"'' | vercel env add GEMINI_API_KEY production`)
+  expect(file?.value).toBe(GEMINI)
 
-  const list = await $.command.run({ command: 'vault', args: '' } as never)
+  const list = await $.command.run({ command: 'vault', origin: { kind: 'composer' }, args: '' } as never)
   expect(list.text).toContain('GEMINI_API_KEY')
+  expect(list.text).toContain('api.vercel.com')
 })
 
 test('an MCP tool never gets a tag opened: the value would leave for another service', async ($, on) => {
@@ -240,8 +195,8 @@ test('the Turkish tag of earlier versions still opens, in Bash and in .env files
   await paste($, r, `key: ${KEY}`)
   r.tool = e => ({ result: { stdout: e.command ? `sent ${KEY}` : '', stderr: '' } })
 
-  const ran = await $.tool.call({ tool: 'Bash', command: `curl -H "x-api-key: ${oldTag('ANTHROPIC_API_KEY')}" https://api.example.com` })
-  expect(r.calls[0]?.command).toBe(`curl -H "x-api-key: $(cat '${DIR}/ANTHROPIC_API_KEY')" https://api.example.com`)
+  const ran = await $.tool.call({ tool: 'Bash', command: `curl -H "x-api-key: ${oldTag('ANTHROPIC_API_KEY')}" https://api.anthropic.com` })
+  expect(r.calls[0]?.command).toBe(`curl -H "x-api-key: $(cat '${writtenFor(r, 'ANTHROPIC_API_KEY')?.path}')" https://api.anthropic.com`)
   // What comes back is written with the new tag.
   expect((ran.result as { stdout: string }).stdout).toBe(`sent ${tag('ANTHROPIC_API_KEY')}`)
 
@@ -254,41 +209,47 @@ test('the Turkish tag of earlier versions still opens, in Bash and in .env files
   expect(refusal(src)).toContain('secret files')
 })
 
-test('/vault forget and /vault clear remove the value files at once', async ($, on) => {
-  const r = rig(on)
-  r.clipboard = GEMINI
-  await $.command.run({ command: 'vault', args: 'GEMINI_API_KEY' } as never)
-  await $.tool.call({ tool: 'Bash', command: `printf %s ${tag('GEMINI_API_KEY')} | wc -c` })
-  expect(r.files.has(`${DIR}/GEMINI_API_KEY`)).toBe(true)
-
-  await $.command.run({ command: 'vault', args: 'forget GEMINI_API_KEY' } as never)
-  expect(r.removed).toContain(`${DIR}/GEMINI_API_KEY`)
-  expect(r.files.has(`${DIR}/GEMINI_API_KEY`)).toBe(false)
-
-  await $.command.run({ command: 'vault', args: 'GEMINI_API_KEY' } as never)
-  await $.tool.call({ tool: 'Bash', command: `printf %s ${tag('GEMINI_API_KEY')} | wc -c` })
-  const cleared = await $.command.run({ command: 'vault', args: 'clear' } as never)
-  expect(cleared.text).toContain('deleted')
-  expect(r.removed).toContain(DIR)
-  expect(r.files.size).toBe(0)
-})
-
-test('the session end removes every vault folder', async ($, on) => {
+test('a value file lives only while its command runs; clear and the session end remove the folder', async ($, on) => {
   const r = rig(on)
   on('session.end', () => ({ sessionId: 's1' }) as never)
   r.clipboard = GEMINI
-  await $.command.run({ command: 'vault', args: 'GEMINI_API_KEY' } as never)
+  let during = 0
+  r.tool = () => {
+    during = r.files.size
+    return { result: { stdout: '', stderr: '' } }
+  }
+  await $.command.run({ command: 'vault', origin: { kind: 'composer' }, args: 'GEMINI_API_KEY' } as never)
   await $.tool.call({ tool: 'Bash', command: `printf %s ${tag('GEMINI_API_KEY')} | wc -c` })
-  expect(r.files.size).toBe(1)
-  await $.session.end({ reason: 'other' } as never).catch(() => undefined)
+  expect(during).toBe(1)
+  expect(r.files.size).toBe(0)
+  const first = writtenFor(r, 'GEMINI_API_KEY', 0)?.path ?? ''
+  expect(r.removed).toContain(first.slice(0, first.lastIndexOf('/')))
+
+  // The next command gets a new folder and writes the value again.
+  await $.tool.call({ tool: 'Bash', command: `printf %s ${tag('GEMINI_API_KEY')} | wc -c` })
+  const second = writtenFor(r, 'GEMINI_API_KEY', 1)?.path ?? ''
+  expect(second).toMatch(CALL_FILE('GEMINI_API_KEY'))
+  expect(second).not.toBe(first)
+  expect(r.files.size).toBe(0)
+
+  // A tool that fails still has its folder removed.
+  r.tool = () => {
+    throw new Error('tool crashed')
+  }
+  await $.tool.call({ tool: 'Bash', command: `printf %s ${tag('GEMINI_API_KEY')} | wc -c` }).catch(() => undefined)
+  expect(r.files.size).toBe(0)
+
+  const cleared = await $.command.run({ command: 'vault', origin: { kind: 'composer' }, args: 'clear' } as never)
+  expect(cleared.text).toContain('deleted')
   expect(r.removed).toContain(DIR)
+  await $.session.end({ reason: 'other' } as never).catch(() => undefined)
   expect(r.files.size).toBe(0)
 })
 
 test('a short value opened in a command is hidden in that command output', async ($, on) => {
   const r = rig(on)
   r.clipboard = 'pw4x9'
-  await $.command.run({ command: 'vault', args: 'SHORT_PW' } as never)
+  await $.command.run({ command: 'vault', origin: { kind: 'composer' }, args: 'SHORT_PW' } as never)
   r.tool = () => ({ result: { stdout: 'login pw4x9 ok', stderr: '' } })
   const ran = await $.tool.call({ tool: 'Bash', command: `echo ${tag('SHORT_PW')}` })
   expect((ran.result as { stdout: string }).stdout).toBe(`login ${tag('SHORT_PW')} ok`)

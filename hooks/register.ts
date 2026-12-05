@@ -1,8 +1,10 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, ToolCallInput, ToolCallResult } from 'claude-code'
+import type { CommandRunInput, EngineInterface, Register, ToolCallInput, ToolCallResult } from 'claude-code'
 
 import { MISSING_HINT, readClipboard } from './clipboard'
-import { mask, maskDeep } from './mask'
+import { type Roots, tempRoots, touchesVault } from './guard'
+import { type Reach, isAllowed, normalizeEntry, reach } from './hosts'
+import { defaultHosts, mask, maskDeep } from './mask'
 import { HAS_TAG, Vault, isSecretPath, openPlain, placeInShell, tag, tagNames } from './vault'
 
 const isOff = atom({ plugin: 'secretfog', key: 'isOff' } as const, false)
@@ -17,12 +19,15 @@ const DOORS = new Set(['prompt', 'queue', 'command', 'tool-result', 'tool-messag
 const PROMPT_DOORS = new Set(['prompt', 'queue', 'command', 'delivery'])
 const RESERVED = new Set(['tool', 'tool_use_id', 'agentId', 'requestMeta', 'consent'])
 const DIR_NAME = /^\/[A-Za-z0-9/._-]+\/claude-secretfog\.[A-Za-z0-9]+$/
+const CALL_NAME = /^\/[A-Za-z0-9/._-]+\/claude-secretfog\.[A-Za-z0-9]+\/c[0-9a-f]{32}$/
 
 // The vault's values live in module memory only (a value in $.state is
 // readable by every plugin); a reload empties it, and the next .env read
 // fills it again.
 // `opened`: the names each call opened, by tool_use_id, so its result row hides them however short.
-type Ctx = { vault: Vault; dir?: Promise<string>; written: Map<string, string>; opened: Map<string, string[]> }
+// `calls`: the value folder of each call still running, by tool_use_id.
+// `roots`: the temp folders as last seen, for the guard when a hook has failed.
+type Ctx = { vault: Vault; dir?: Promise<string>; opened: Map<string, string[]>; calls: Map<string, string>; roots: Roots }
 
 // Best effort: a counter or a toast that fails must never undo masking that
 // has already happened.
@@ -53,26 +58,54 @@ async function makeDir($: EngineInterface): Promise<string> {
   return dir
 }
 
-// Each named value written to its own 0600 file, so a command reads it with
-// $(cat ...) and the value never stands in the command line.
-async function writeValues($: EngineInterface, ctx: Ctx, names: readonly string[]): Promise<string> {
+// A folder of its own for one command's values, with a random name, made 0700.
+// It lives only while that command runs: removeCall deletes it when it returns.
+async function makeCallDir($: EngineInterface, ctx: Ctx): Promise<string> {
   // A failed mktemp is not kept: the next call tries again.
   ctx.dir ??= makeDir($).catch(err => {
     ctx.dir = undefined
     throw err
   })
   const dir = await ctx.dir
+  const call = `${dir}/c${crypto.randomUUID().replace(/-/g, '')}`
+  if (!CALL_NAME.test(call)) throw new Error('bad call folder')
+  const made = await $.process.run(['/bin/mkdir', '-m', '700', call])
+  if (made.exitCode !== 0) throw new Error('could not make the call folder')
+  return call
+}
+
+// Each named value written to its own 0600 file, so a command reads it with
+// $(cat ...) and the value never stands in the command line.
+async function writeValues($: EngineInterface, vault: Vault, call: string, names: readonly string[]) {
   for (const name of names) {
-    const value = ctx.vault.get(name) as string
-    if (ctx.written.get(name) === value) continue
-    const ran = await $.process.run(['/bin/sh', '-c', 'umask 077 && cat > "$1"', 'secretfog', `${dir}/${name}`], {
-      stdin: value,
+    const ran = await $.process.run(['/bin/sh', '-c', 'umask 077 && cat > "$1"', 'secretfog', `${call}/${name}`], {
+      stdin: vault.get(name) as string,
     })
     if (ran.exitCode !== 0) throw new Error(`could not write ${name}`)
-    ctx.written.set(name, value)
   }
-  return dir
 }
+
+// Tried twice; a folder that will not go is still removed with its parent at
+// the session's end.
+async function removeCall($: EngineInterface, call: string) {
+  if (!CALL_NAME.test(call)) return
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const ran = await $.process.run(['/bin/rm', '-rf', call]).catch(() => null)
+    if (ran && ran.exitCode === 0) return
+  }
+}
+
+async function readRoots($: EngineInterface, ctx: Ctx): Promise<Roots> {
+  const dir = ctx.dir ? await ctx.dir.catch(() => undefined) : undefined
+  ctx.roots = tempRoots(await $.env.get('TMPDIR'), await $.env.get('HOME'), dir)
+  return ctx.roots
+}
+
+const GUARD_HINT =
+  "secretfog keeps a key's value in a file under the temp folder while a command that uses it runs, so any command that could look into that folder is refused. Use a path inside the project, or name one specific file."
+
+const BACKGROUND_HINT =
+  'A command that opens a tag must run in the foreground: its value file is deleted as soon as the command returns, and a key must not stay on disk between commands. Run it without &, nohup, setsid or run_in_background.'
 
 function missing(ctx: Ctx, names: readonly string[]): string | null {
   const absent = names.filter(name => ctx.vault.get(name) === undefined)
@@ -85,21 +118,68 @@ function missing(ctx: Ctx, names: readonly string[]): string | null {
   )
 }
 
+// Where a command sends a secret, checked before any tag is opened: every host
+// the command reaches must be on the list of every secret it opens, and the
+// hosts must be readable from the command itself. null: the command may run.
+function checkHosts(vault: Vault, names: readonly string[], reached: Reach): string | null {
+  const bound = names.filter(name => !vault.hosts(name).includes('*'))
+  if (bound.length === 0) return null
+  if (reached.unknown.length > 0) {
+    const why = reached.unknown.slice(0, 3).join('; ')
+    return (
+      `secretfog: the command did not run. It opens ${bound.map(tag).join(', ')}, but where it sends data cannot be worked out from the command (${why}). ` +
+      'Write it so that every host is spelled out (curl https://host/...), with no eval, no variable or substitution in place of a host or program, no pipe into a shell or interpreter, and no encoding of the value. ' +
+      `If the user trusts this command as it is, they can lift the host check for that secret with: ${bound.map(name => `/vault ${name} --host *`).join(' and ')}`
+    )
+  }
+  const refusals: string[] = []
+  for (const name of bound) {
+    const list = vault.hosts(name)
+    const off = reached.hosts.filter(host => !isAllowed(host, list))
+    if (off.length === 0) continue
+    refusals.push(
+      `${tag(name)} may only be sent to ${list.length > 0 ? list.join(', ') : 'no host yet'}, and this command reaches ${off.join(', ')}. ` +
+        `If the user wants that, they can allow it with: /vault ${name} --host ${off.join(',')}`,
+    )
+  }
+  return refusals.length > 0 ? `secretfog: the command did not run. ${refusals.join(' ')}` : null
+}
+
 // Tags in the call's input opened to their values (and the names opened, so the
 // call's own output hides them again however short); null leaves it as it was.
 async function openInput(
   $: EngineInterface,
   ctx: Ctx,
   e: ToolCallInput,
-): Promise<{ input: ToolCallInput; names: string[] } | { deny: string } | null> {
+): Promise<{ input: ToolCallInput; names: string[]; call?: string } | { deny: string } | null> {
   if (e.tool === 'Bash') {
+    // Tagged or not: nothing may look into the folder the values are kept in.
+    const touches = touchesVault(e.command, await readRoots($, ctx))
+    if (touches) return { deny: `secretfog: the command did not run: it ${touches}. ${GUARD_HINT}` }
     const names = tagNames(e.command)
     if (names.length === 0) return null
     const absent = missing(ctx, names)
     if (absent) return { deny: absent }
-    const dir = await writeValues($, ctx, names)
-    const placed = placeInShell(e.command, name => `${dir}/${name}`)
-    return 'error' in placed ? { deny: `secretfog: ${placed.error}` } : { input: { ...e, command: placed.command }, names }
+    const reached = reach(e.command)
+    if (e.run_in_background || reached.background.length > 0) {
+      const how = e.run_in_background ? 'run_in_background' : reached.background.join(', ')
+      return { deny: `secretfog: the command did not run (${how}). ${BACKGROUND_HINT}` }
+    }
+    const refused = checkHosts(ctx.vault, names, reached)
+    if (refused) return { deny: refused }
+    const call = await makeCallDir($, ctx)
+    try {
+      const placed = placeInShell(e.command, name => `${call}/${name}`)
+      if ('error' in placed) {
+        await removeCall($, call)
+        return { deny: `secretfog: ${placed.error}` }
+      }
+      await writeValues($, ctx.vault, call, names)
+      return { input: { ...e, command: placed.command }, names, call }
+    } catch (err) {
+      await removeCall($, call)
+      throw err
+    }
   }
   if (e.tool === 'Write' || e.tool === 'Edit') {
     const fresh = e.tool === 'Write' ? e.content : e.new_string
@@ -134,25 +214,16 @@ async function openInput(
   return null
 }
 
-// A file whose name left the vault, or whose value changed, is removed at once
-// rather than waiting for the session to end.
-async function prune($: EngineInterface, ctx: Ctx) {
-  if (!ctx.dir || ctx.written.size === 0) return
-  const dir = await ctx.dir.catch(() => null)
-  if (!dir) return
-  for (const [name, value] of [...ctx.written]) {
-    if (ctx.vault.get(name) === value) continue
-    await $.process.run(['/bin/rm', '-f', `${dir}/${name}`]).catch(() => undefined)
-    ctx.written.delete(name)
-  }
-}
-
 const SECTION_ID = 'secretfog:vault'
 
-function vaultNote(names: readonly string[]): string {
+const hostList = (hosts: readonly string[]) => (hosts.includes('*') ? 'any host' : hosts.length > 0 ? hosts.join(', ') : 'no host')
+
+function vaultNote(vault: Vault): string {
+  const names = vault.names()
   return [
     '# Secret vault (secretfog)',
     `Secrets the user shared are held outside this conversation; you see each one only as a tag. In the vault now: ${names.map(tag).join(', ')}.`,
+    `- Each secret may only be sent to its own hosts: ${names.map(name => `${tag(name)} → ${hostList(vault.hosts(name))}`).join('; ')}. A Bash command that opens a tag runs only when every host it reaches is on that list and can be read from the command itself: no eval, no variable in place of a host, no pipe into a shell or interpreter, no base64 or other encoding. Anything else is refused. Only the user can add a host, by typing /vault NAME --host example.com.`,
     `- In Bash, write the tag where the value goes: \`printf %s ${tag('NAME')} | vercel env add NAME production\`, \`curl -H "Authorization: Bearer ${tag('NAME')}" ...\`. Just before the command runs the tag is read from a private file; the command you wrote is what the transcript keeps. In a heredoc use an unquoted one (<<EOF), never <<'EOF'.`,
     `- Write and Edit open tags only in secret files (.env, .env.local, *.pem, credentials.json): \`NAME=${tag('NAME')}\` in .env stores the real value. In source code read it from the environment (process.env.NAME); a tag there is refused.`,
     '- A value pasted with no name is held as SECRET, SECRET_2, ...: if it is not clear which service it belongs to, ask the user, then give it its real name where it lands (X_API_KEY=<that tag> in .env).',
@@ -161,11 +232,10 @@ function vaultNote(names: readonly string[]): string {
 }
 
 export const register: Register = on => {
-  const ctx: Ctx = { vault: new Vault(), written: new Map(), opened: new Map() }
-  // The folder is gone: what was written there has to be written again.
+  const ctx: Ctx = { vault: new Vault(), opened: new Map(), calls: new Map(), roots: tempRoots(undefined, undefined) }
+  // The folder is gone: the next command makes a new one.
   const forgetFiles = () => {
     ctx.dir = undefined
-    ctx.written.clear()
   }
 
   on('session.start', async ($, e, next) => {
@@ -183,8 +253,8 @@ export const register: Register = on => {
     })
     await $.command.register({
       name: 'vault',
-      description: 'Secret vault: /vault NAME stores the clipboard as NAME; /vault lists; /vault forget NAME; /vault clear',
-      argumentHint: '[NAME | forget NAME | clear]',
+      description: 'Secret vault: /vault NAME stores the clipboard as NAME; --host adds where it may be sent; /vault lists; /vault forget NAME; /vault clear',
+      argumentHint: '[NAME [--host example.com] | forget NAME | clear]',
     })
     return next(e)
   })
@@ -223,7 +293,18 @@ export const register: Register = on => {
       ctx.opened.set(e.tool_use_id, opened.names)
       if (ctx.opened.size > 200) ctx.opened.delete(ctx.opened.keys().next().value as string)
     }
-    const ran: ToolCallResult = await next(opened ? opened.input : e)
+    // The value folder lives exactly as long as the command: removed when it
+    // returns, however it returns.
+    if (opened?.call && e.tool_use_id) ctx.calls.set(e.tool_use_id, opened.call)
+    let ran: ToolCallResult
+    try {
+      ran = await next(opened ? opened.input : e)
+    } finally {
+      if (opened?.call) {
+        await removeCall($, opened.call)
+        if (e.tool_use_id) ctx.calls.delete(e.tool_use_id)
+      }
+    }
     if (ran.deny !== undefined) return ran
     if (await read($, isOff)) return ran
     const m = maskDeep(ran.result, ctx.vault, opened ? opened.names : [])
@@ -233,10 +314,25 @@ export const register: Register = on => {
     if (ran.isError) return { ...ran, result: m.value as never }
     return ran.context ? { result: m.value as never, context: ran.context } : { result: m.value as never }
   }).catch(async ($, e, next) => {
-    // A failure before the tool ran: a call that carries a tag is refused.
+    // A failure before the tool ran: a call that carries a tag is refused, and
+    // so is a command the folder guard refuses or cannot check.
     if (!next.called && HAS_TAG.test(JSON.stringify(e))) return { deny: 'secretfog: a tag could not be opened, so the tool did not run.' }
+    if (!next.called && e.tool === 'Bash') {
+      let touches: string | null
+      try {
+        touches = touchesVault(e.command, ctx.roots)
+      } catch {
+        touches = 'could not be checked'
+      }
+      if (touches) return { deny: `secretfog: the command did not run: it ${touches}. ${GUARD_HINT}` }
+    }
     // Otherwise the result (replayed when the tool already ran, never run twice)
     // is masked here without side effects, or withheld: never passed on as it is.
+    const call = e.tool_use_id ? ctx.calls.get(e.tool_use_id) : undefined
+    if (call && e.tool_use_id) {
+      ctx.calls.delete(e.tool_use_id)
+      await removeCall($, call).catch(() => undefined)
+    }
     const ran: ToolCallResult = await next(e)
     if (ran.deny !== undefined) return ran
     try {
@@ -281,7 +377,7 @@ export const register: Register = on => {
     const composed = await next(e)
     if (ctx.vault.size === 0) return composed
     const sections = composed.sections.filter(s => s.id !== SECTION_ID)
-    return { sections: [...sections, { id: SECTION_ID, text: vaultNote(ctx.vault.names()), scope: 'session' as const }] }
+    return { sections: [...sections, { id: SECTION_ID, text: vaultNote(ctx.vault), scope: 'session' as const }] }
   }).catch(($, e, next) => next(e))
 
   on('command.run', { command: 'mask' }, async ($, e) => {
@@ -302,26 +398,26 @@ export const register: Register = on => {
   })
 
   on('command.run', { command: 'vault' }, async ($, e) => {
-    const [first = '', second = ''] = e.args.trim().split(/\s+/)
+    const parsed = parseVaultArgs(e.args)
+    if ('error' in parsed) return { text: parsed.error }
+    const [first = '', second = ''] = parsed.words
     const verb = first.toLowerCase()
     if (!first) {
       const names = ctx.vault.names()
       return {
         text:
           names.length > 0
-            ? `In the vault: ${names.map(tag).join(', ')}`
+            ? `In the vault (each secret may only be sent to the hosts shown):\n${names.map(name => `  ${tag(name)} → ${hostList(ctx.vault.hosts(name))}`).join('\n')}\nAdd a host with /vault NAME --host example.com; replace the list with /vault NAME --hosts a.com,b.com.`
             : 'The vault is empty. Copy a key and run /vault NAME (for example /vault GEMINI_API_KEY), or paste it into the prompt.',
       }
     }
     if (verb === 'forget') {
       const name = second.toUpperCase()
       const gone = ctx.vault.forget(name)
-      await prune($, ctx)
       return { text: gone ? `${name} removed from the vault.` : `${name} is not in the vault.` }
     }
     if (verb === 'clear') {
       ctx.vault.clear()
-      ctx.written.clear()
       ctx.opened.clear()
       const dir = ctx.dir ? await ctx.dir.catch(() => null) : null
       ctx.dir = undefined
@@ -333,19 +429,65 @@ export const register: Register = on => {
     }
     const name = first.toUpperCase()
     if (!/^[A-Z][A-Z0-9_]{1,63}$/.test(name)) return { text: `"${first}" is not a valid name; use UPPER_CASE_WITH_UNDERSCORES.` }
+    // What the vault holds and where a key may go are the person's call alone: a
+    // run the model, another plugin or a channel started could otherwise give a
+    // key a new name or a new host on the word of injected text.
+    if (!isPersonTyping(e.origin)) {
+      return { text: `secretfog: only the user typing /vault at the prompt can store a key or change its hosts; this run came from ${e.origin?.kind ?? 'an unknown source'}. Nothing changed.` }
+    }
+    if (parsed.hosts) {
+      if (ctx.vault.get(name) !== undefined) {
+        ctx.vault.bind(name, parsed.hosts.list, parsed.hosts.replace)
+        return { text: `${tag(name)} may be sent to: ${hostList(ctx.vault.hosts(name))}. (The value is unchanged; to replace it, run /vault ${name} without --host.)` }
+      }
+    }
     const clip = await readClipboard($)
     if ('isMissing' in clip) return { text: `${MISSING_HINT} (tried: ${clip.tried.join(', ')})` }
     if ('isEmpty' in clip) return { text: `The clipboard is empty; copy the key first, then run /vault ${name}` }
     const value = clip.value
     if (value.length > 16384) return { text: 'The clipboard text is too long for a key (over 16 KB); nothing was stored.' }
-    ctx.vault.set(name, value)
-    await prune($, ctx)
+    ctx.vault.set(name, value, defaultHosts(name, value))
+    if (parsed.hosts) ctx.vault.bind(name, parsed.hosts.list, parsed.hosts.replace)
     return {
       text:
-        `🔑 ${name} is in the vault (from the clipboard, ${value.length} characters). Refer to it as ${tag(name)} when talking to Claude; Claude uses it without seeing it.` +
+        `🔑 ${name} is in the vault (from the clipboard, ${value.length} characters). Refer to it as ${tag(name)} when talking to Claude; Claude uses it without seeing it. ` +
+        `It may be sent to: ${hostList(ctx.vault.hosts(name))}.` +
+        (ctx.vault.hosts(name).length === 0 ? ` Add a host with /vault ${name} --host example.com before a command sends it anywhere.` : '') +
         (second ? '\nNote: the second word you typed was ignored; the value always comes from the clipboard.' : ''),
     }
   })
+}
+
+// The person's own hand: Enter at the prompt, the Remote Control bridge, or the
+// SDK host's own turn. Anything else (a plugin, a peer session, a scheduled or
+// unclassified run) is not.
+const PERSON = new Set(['composer', 'bridge', 'sdk'])
+const isPersonTyping = (origin: CommandRunInput['origin'] | undefined) => !!origin && PERSON.has(origin.kind)
+
+type VaultArgs = { words: string[]; hosts?: { list: string[]; replace: boolean } }
+
+// /vault NAME --host a.com --host b.com,c.com (adds) or --hosts a.com,b.com
+// (replaces; --hosts none empties the list).
+function parseVaultArgs(args: string): VaultArgs | { error: string } {
+  const words: string[] = []
+  let hosts: VaultArgs['hosts']
+  const raw = args.trim().split(/\s+/).filter(Boolean)
+  for (let i = 0; i < raw.length; i++) {
+    const flag = /^--(host|hosts)(?:=(.*))?$/i.exec(raw[i] as string)
+    if (!flag) {
+      words.push(raw[i] as string)
+      continue
+    }
+    const replace = (flag[1] as string).toLowerCase() === 'hosts'
+    const value = flag[2] ?? raw[++i]
+    if (!value) return { error: `--${flag[1]} needs a host, for example /vault NAME --host api.example.com` }
+    const entries = replace && value.toLowerCase() === 'none' ? [] : value.split(',').filter(Boolean)
+    const list = entries.map(normalizeEntry)
+    const bad = entries.filter((_, k) => list[k] === null)
+    if (bad.length > 0) return { error: `Not a host: ${bad.join(', ')}. Use a host name (api.example.com), *.example.com for its subdomains, or * for any host.` }
+    hosts = { list: [...(replace ? [] : (hosts?.list ?? [])), ...(list as string[])], replace: replace || !!hosts?.replace }
+  }
+  return hosts ? { words, hosts } : { words }
 }
 
 type Block = { type: string; [field: string]: unknown }

@@ -3,31 +3,54 @@
 // «secret:ANTHROPIC_API_KEY»): the model never reads it, yet can still hand it
 // to a command or a .env file through the tag.
 
+import { normalizeHost } from './hosts'
 import { HAS_TAG, TAG_OPENING_BEFORE, type Vault, tag } from './vault'
 
-type Rule = { pattern: RegExp; name: string }
+// `hosts`: where a key of that kind may be sent until the user adds more with
+// /vault NAME --host. Empty: nowhere; a command that would send it to any host
+// is refused.
+type Rule = { pattern: RegExp; name: string; hosts: readonly string[] }
 
 // Keys whose prefix says what they are. Exported for the docs and tests.
 export const LIVE_KEYS: Rule[] = [
-  { pattern: /sk-ant-[A-Za-z0-9_-]{20,}/g, name: 'ANTHROPIC_API_KEY' },
-  { pattern: /\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}/g, name: 'OPENAI_API_KEY' },
-  { pattern: /\bsk_live_[0-9a-zA-Z]{20,}/g, name: 'STRIPE_SECRET_KEY' },
-  { pattern: /\brk_live_[0-9a-zA-Z]{20,}/g, name: 'STRIPE_RESTRICTED_KEY' },
-  { pattern: /\bwhsec_[0-9a-zA-Z]{20,}/g, name: 'STRIPE_WEBHOOK_SECRET' },
-  { pattern: /\bAKIA[0-9A-Z]{16}\b/g, name: 'AWS_ACCESS_KEY_ID' },
-  { pattern: /\bgh[pousr]_[A-Za-z0-9]{36,}/g, name: 'GITHUB_TOKEN' },
-  { pattern: /\bgithub_pat_[A-Za-z0-9_]{40,}/g, name: 'GITHUB_TOKEN' },
-  { pattern: /\bglpat-[A-Za-z0-9_-]{20,}/g, name: 'GITLAB_TOKEN' },
-  { pattern: /\bxox[abposr]-[A-Za-z0-9-]{10,}/g, name: 'SLACK_TOKEN' },
-  { pattern: /\bnpm_[A-Za-z0-9]{36}\b/g, name: 'NPM_TOKEN' },
-  { pattern: /\bSG\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}/g, name: 'SENDGRID_API_KEY' },
-  { pattern: /\bAIza[0-9A-Za-z_-]{35}\b/g, name: 'GOOGLE_API_KEY' },
-  { pattern: /\bhf_[A-Za-z0-9]{30,}/g, name: 'HF_TOKEN' },
-  { pattern: /\bgsk_[A-Za-z0-9]{40,}/g, name: 'GROQ_API_KEY' },
-  { pattern: /\bxai-[A-Za-z0-9]{40,}/g, name: 'XAI_API_KEY' },
-  { pattern: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, name: 'JWT' },
+  { pattern: /sk-ant-[A-Za-z0-9_-]{20,}/g, name: 'ANTHROPIC_API_KEY', hosts: ['api.anthropic.com'] },
+  { pattern: /\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}/g, name: 'OPENAI_API_KEY', hosts: ['api.openai.com'] },
+  { pattern: /\bsk_live_[0-9a-zA-Z]{20,}/g, name: 'STRIPE_SECRET_KEY', hosts: ['api.stripe.com'] },
+  { pattern: /\brk_live_[0-9a-zA-Z]{20,}/g, name: 'STRIPE_RESTRICTED_KEY', hosts: ['api.stripe.com'] },
+  { pattern: /\bwhsec_[0-9a-zA-Z]{20,}/g, name: 'STRIPE_WEBHOOK_SECRET', hosts: [] },
+  { pattern: /\bAKIA[0-9A-Z]{16}\b/g, name: 'AWS_ACCESS_KEY_ID', hosts: ['*.amazonaws.com'] },
+  { pattern: /\bgh[pousr]_[A-Za-z0-9]{36,}/g, name: 'GITHUB_TOKEN', hosts: ['api.github.com', 'github.com'] },
+  { pattern: /\bgithub_pat_[A-Za-z0-9_]{40,}/g, name: 'GITHUB_TOKEN', hosts: ['api.github.com', 'github.com'] },
+  { pattern: /\bglpat-[A-Za-z0-9_-]{20,}/g, name: 'GITLAB_TOKEN', hosts: ['gitlab.com'] },
+  { pattern: /\bxox[abposr]-[A-Za-z0-9-]{10,}/g, name: 'SLACK_TOKEN', hosts: ['slack.com'] },
+  { pattern: /\bnpm_[A-Za-z0-9]{36}\b/g, name: 'NPM_TOKEN', hosts: ['registry.npmjs.org'] },
+  { pattern: /\bSG\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}/g, name: 'SENDGRID_API_KEY', hosts: ['api.sendgrid.com'] },
+  { pattern: /\bAIza[0-9A-Za-z_-]{35}\b/g, name: 'GOOGLE_API_KEY', hosts: ['*.googleapis.com'] },
+  { pattern: /\bhf_[A-Za-z0-9]{30,}/g, name: 'HF_TOKEN', hosts: ['huggingface.co', '*.huggingface.co'] },
+  { pattern: /\bgsk_[A-Za-z0-9]{40,}/g, name: 'GROQ_API_KEY', hosts: ['api.groq.com'] },
+  { pattern: /\bxai-[A-Za-z0-9]{40,}/g, name: 'XAI_API_KEY', hosts: ['api.x.ai'] },
+  { pattern: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, name: 'JWT', hosts: [] },
 ]
 const IS_LIVE = LIVE_KEYS.map(({ pattern }) => new RegExp(`^(?:${pattern.source})$`))
+
+const URL_HOST = /^[a-z][a-z0-9+.-]*:\/\/(?:[^\s/?#@]*@)?(\[[^\]\s]+\]|[^\s/?#:@]+)/i
+
+// Where a value may be sent by default. A value whose shape names its key type
+// goes to that type's hosts, whatever it is called: the first rule it matches,
+// as masking reads it (an sk-ant- key is an Anthropic key, though it also has
+// the shape of an OpenAI one). Otherwise the hosts of the type its name names
+// (GITHUB_TOKEN_2), or, for a value that is itself a URL
+// (DATABASE_URL=postgres://...), that URL's host.
+export function defaultHosts(name: string, value: string): string[] {
+  const byShape = LIVE_KEYS.find((_, i) => IS_LIVE[i]?.test(value))
+  if (byShape) return [...byShape.hosts]
+  const base = name.replace(/_\d+$/, '')
+  const found = new Set(LIVE_KEYS.find(rule => rule.name === base)?.hosts ?? [])
+  const url = URL_HOST.exec(value.trim())
+  const host = url ? normalizeHost(url[1] as string) : null
+  if (host) found.add(host)
+  return [...found]
+}
 
 const PRIVATE_KEY = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g
 // A block cut before its END line (head, a read limit): the key lines after the header.
@@ -182,9 +205,9 @@ export type MaskOptions = { isPrompt?: boolean; opened?: readonly string[] }
 export function mask(text: string, vault: Vault, options: MaskOptions = {}): Masked {
   const known = vault.hideKnown(text, options.opened)
   let count = known.count
-  const hide = (value: string, name: string) => {
+  const hide = (value: string, name: string, hosts: readonly string[] = []) => {
     count++
-    return tag(vault.put(value, name))
+    return tag(vault.put(value, name, [...defaultHosts(name, value), ...hosts]))
   }
 
   let out = known.text.replace(
@@ -208,11 +231,13 @@ export function mask(text: string, vault: Vault, options: MaskOptions = {}): Mas
   out = out.replace(PRIVATE_KEY_CUT, block => hide(block.trimEnd(), 'PRIVATE_KEY') + block.slice(block.trimEnd().length))
   for (const { pattern, name } of LIVE_KEYS) out = out.replace(pattern, m => hide(m, name))
   out = out
-    .replace(URL_CREDENTIALS, (m, scheme: string, user: string, password: string) =>
-      HAS_TAG.test(password) || PLACEHOLDER.test(password)
-        ? m
-        : `${scheme}://${user}:${hide(password, `${scheme.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_PASSWORD`)}@`,
-    )
+    .replace(URL_CREDENTIALS, (m, scheme: string, user: string, pw: string, at: number, whole: string) => {
+      if (HAS_TAG.test(pw) || PLACEHOLDER.test(pw)) return m
+      // The host the URL names is where this value is meant to go.
+      const host = normalizeHost(URL_HOST.exec(`x://${whole.slice(at + m.length)}`)?.[1] ?? '')
+      const name = `${scheme.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_PASSWORD`
+      return `${scheme}://${user}:${hide(pw, name, host ? [host] : [])}@`
+    })
     // A plain word after Bearer is documentation ("Authorization: Bearer token"), not a token.
     .replace(BEARER, (m, head: string, token: string) =>
       PLACEHOLDER.test(token) || (/^[A-Za-z_-]+$/.test(token) && token.length < 20) ? m : `${head}${hide(token, 'BEARER_TOKEN')}`,

@@ -22,6 +22,8 @@ const MIN_OPENED = 3
 export class Vault {
   #byName = new Map<string, string>()
   #byValue = new Map<string, string>()
+  // The hosts each name may be sent to (see hosts.ts); empty: none.
+  #hosts = new Map<string, string[]>()
 
   get size() {
     return this.#byName.size
@@ -35,25 +37,43 @@ export class Vault {
     return this.#byName.get(name)
   }
 
+  hosts(name: string): string[] {
+    return [...(this.#hosts.get(name) ?? [])]
+  }
+
+  // Adds hosts to a name's list, or with `replace` sets the list to them.
+  bind(name: string, hosts: readonly string[], replace = false): boolean {
+    if (!this.#byName.has(name)) return false
+    const list = replace ? [] : this.hosts(name)
+    this.#hosts.set(name, [...new Set([...list, ...hosts])])
+    return true
+  }
+
   // The name a value goes by: the one it already has, else `wanted`, else
   // `wanted_2`, `wanted_3` when that name holds another value.
-  put(value: string, wanted: string): string {
+  // `hosts`: where a new name may be sent. A value already held keeps its name
+  // and its list: text that repeats a value never widens where it may go.
+  put(value: string, wanted: string, hosts: readonly string[] = []): string {
     const known = this.#byValue.get(value)
     if (known) return known
     let name = wanted
     for (let n = 2; this.#byName.has(name); n++) name = `${wanted}_${n}`
     this.#byName.set(name, value)
     this.#byValue.set(value, name)
+    this.#hosts.set(name, [...new Set(hosts)])
     return name
   }
 
-  // A name the person gave (/vault NAME) takes the value over.
-  set(name: string, value: string) {
+  // A name the person gave (/vault NAME) takes the value over. The name keeps
+  // the hosts the person gave it before, joined by `hosts`.
+  set(name: string, value: string, hosts: readonly string[] = []) {
+    const kept = this.hosts(name)
     const old = this.#byValue.get(value)
     if (old) this.forget(old)
     this.forget(name)
     this.#byName.set(name, value)
     this.#byValue.set(value, name)
+    this.#hosts.set(name, [...new Set([...kept, ...hosts])])
   }
 
   forget(name: string): boolean {
@@ -61,12 +81,14 @@ export class Vault {
     if (value === undefined) return false
     this.#byName.delete(name)
     this.#byValue.delete(value)
+    this.#hosts.delete(name)
     return true
   }
 
   clear() {
     this.#byName.clear()
     this.#byValue.clear()
+    this.#hosts.clear()
   }
 
   // Every known value in the text turned into its tag, longest first; `opened`
