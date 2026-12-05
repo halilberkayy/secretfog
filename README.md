@@ -138,11 +138,13 @@ Once a value is in the vault, it is replaced by its tag wherever it shows up aga
 - To use a value in a shell command, secretfog writes it to a file created with `umask 077` (mode `0600`) inside a folder made by `mktemp -d` (mode `0700`), passing the value on stdin, never as an argument. The command reads it with `$(cat '<file>')`, so the value is not in the command line, the permission prompt, `ps` output or the transcript.
 - Tags are refused where they would be unsafe: inside an MCP tool's input, in a non-secret file, inside a quoted heredoc, and inside the quoted script of `bash -c`, `eval` or `ssh`, where a second shell would parse the value again.
 - Value files are deleted when you `/vault forget` or `/vault clear`, when a value changes, when the mod reloads, and when the session ends.
-- If anything goes wrong while opening a tag, the tool call is refused rather than run with the tag or the value in it.
+- It fails closed. If anything goes wrong while opening a tag, the tool call is refused rather than run with the tag or the value in it. If masking itself fails, the prompt is masked again or not sent, a tool's output is withheld, and a session row is stored with its text withheld: the original text is never passed on.
+- Clipboard readers are run by absolute path (their system locations, then absolute `PATH` folders only), so a program of the same name in a project folder is never run.
 
 **What it does not guarantee:**
 
 - **Detection is pattern-based.** A key in a format it does not know, a short password, or a value split across lines can get through. Long random tokens are caught well; short ones (20 to 24 characters) with no name around them are missed more often. Use `/vault NAME` for anything that matters, so the value never goes through the prompt at all.
+- **Opening a tag in Bash needs no extra approval.** secretfog does not judge where a command sends the value: `curl https://anywhere.example -H "x-api-key: «secret:KEY»"` works by design. What stands between a command and your key is Claude Code's own permission prompt, which shows the command with the tag and the host. In a mode that skips that prompt, nothing does.
 - **It is not a sandbox.** Claude runs commands with your permissions. A command can read the value file, a `.env` file, or the environment, and send the value somewhere or print it in a transformed form (base64, reversed, split up) that the mask does not recognise. secretfog stops accidental exposure; it does not stop a model or a prompt injection that sets out to leak a key. Review the commands you approve.
 - **The value is on disk while the session runs**, in the `0600` files under your temp folder and in any `.env` file Claude writes. Anyone with access to your user account can read them.
 - **Values you pasted before installing secretfog**, or while masking was off, are already in your transcripts and in Claude Code's prompt history.

@@ -24,10 +24,19 @@ const DIR_NAME = /^\/[A-Za-z0-9/._-]+\/claude-secretfog\.[A-Za-z0-9]+$/
 // `opened`: the names each call opened, by tool_use_id, so its result row hides them however short.
 type Ctx = { vault: Vault; dir?: Promise<string>; written: Map<string, string>; opened: Map<string, string[]> }
 
+// Best effort: a counter or a toast that fails must never undo masking that
+// has already happened.
 async function note($: EngineInterface, count: number, where: string) {
-  await update($, masked, n => n + count)
-  $.ui.toast(`🔒 secretfog: ${count} secret value${count === 1 ? '' : 's'} moved to the vault (${where})`)
+  try {
+    await update($, masked, n => n + count)
+    await Promise.resolve($.ui.toast(`🔒 secretfog: ${count} secret value${count === 1 ? '' : 's'} moved to the vault (${where})`))
+  } catch {
+    // ignored on purpose
+  }
 }
+
+const WITHHELD_RESULT = 'secretfog: the tool ran, but its output could not be checked for secrets, so it was withheld.'
+const WITHHELD_TEXT = '[secretfog: withheld; this text could not be checked for secrets]'
 
 async function removeDirs($: EngineInterface, dirs: readonly string[]) {
   for (const dir of dirs) {
@@ -194,7 +203,16 @@ export const register: Register = on => {
     if (m.count === 0) return next(e)
     await note($, m.count, 'prompt')
     return next({ ...e, text: m.text })
-  }).catch(($, e, next) => next(e))
+  }).catch(($, e, next) => {
+    // Fail closed: the prompt goes on masked, or not at all.
+    if (next.called || e.command) return next(e)
+    try {
+      const m = mask(e.text, ctx.vault, { isPrompt: true })
+      return next(m.count > 0 ? { ...e, text: m.text } : e)
+    } catch {
+      return { drop: 'secretfog: the prompt could not be checked for secrets, so it was not sent. Try again, or turn masking off with /mask off.' }
+    }
+  })
 
   // Tags opened on the way in; the tool's own record (what the screen draws
   // and the transcript keeps) masked on the way out.
@@ -214,10 +232,21 @@ export const register: Register = on => {
     // A failed command prints the value too (curl -v, a stack trace): its record is masked the same way.
     if (ran.isError) return { ...ran, result: m.value as never }
     return ran.context ? { result: m.value as never, context: ran.context } : { result: m.value as never }
-  }).catch(($, e, next) => {
-    if (next.called) return next(e)
-    const text = JSON.stringify(e)
-    return HAS_TAG.test(text) ? { deny: 'secretfog: a tag could not be opened, so the tool did not run.' } : next(e)
+  }).catch(async ($, e, next) => {
+    // A failure before the tool ran: a call that carries a tag is refused.
+    if (!next.called && HAS_TAG.test(JSON.stringify(e))) return { deny: 'secretfog: a tag could not be opened, so the tool did not run.' }
+    // Otherwise the result (replayed when the tool already ran, never run twice)
+    // is masked here without side effects, or withheld: never passed on as it is.
+    const ran: ToolCallResult = await next(e)
+    if (ran.deny !== undefined) return ran
+    try {
+      const m = maskDeep(ran.result, ctx.vault, (e.tool_use_id && ctx.opened.get(e.tool_use_id)) || [])
+      if (!m) return ran
+      if (ran.isError) return { ...ran, result: m.value as never }
+      return ran.context ? { result: m.value as never, context: ran.context } : { result: m.value as never }
+    } catch {
+      return { deny: WITHHELD_RESULT }
+    }
   })
 
   // Every row the model will read: prompts, errors, attachments, hook text.
@@ -232,7 +261,21 @@ export const register: Register = on => {
     if (count === 0) return next(e)
     await note($, count, e.door)
     return next({ ...e, message: { ...e.message, content } })
-  }).catch(($, e, next) => next(e))
+  }).catch(($, e, next) => {
+    if (next.called || !DOORS.has(e.door)) return next(e)
+    // Fail closed: the row is stored masked, or with its text withheld.
+    try {
+      let count = 0
+      const content = e.message.content.map(block => {
+        const m = maskBlock(block, ctx.vault, PROMPT_DOORS.has(e.door), ctx.opened)
+        count += m.count
+        return m.block
+      })
+      return next(count > 0 ? { ...e, message: { ...e.message, content } } : e)
+    } catch {
+      return next({ ...e, message: { ...e.message, content: e.message.content.map(withhold) } })
+    }
+  })
 
   on('prompt.compose', async ($, e, next) => {
     const composed = await next(e)
@@ -335,6 +378,21 @@ function maskBlock(
     }
   }
   return { block, count: 0 }
+}
+
+// A block's text replaced whole: what a row carries when it could not be
+// masked. Built fresh, copying only what a block needs, since the block it
+// replaces may be the one that could not be read.
+function withhold(block: Block): Block {
+  try {
+    if (block.type === 'text') return { type: 'text', text: WITHHELD_TEXT }
+    if (block.type === 'tool_result') {
+      return { type: 'tool_result', tool_use_id: String(block.tool_use_id), content: WITHHELD_TEXT, ...(block.is_error ? { is_error: true } : {}) }
+    }
+    return block
+  } catch {
+    return { type: 'text', text: WITHHELD_TEXT }
+  }
 }
 
 // A text block inside a tool result: the strict rules, plus the names its call opened.
