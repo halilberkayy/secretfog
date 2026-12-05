@@ -103,7 +103,9 @@ A command is refused when its hosts **cannot be worked out** from its own text:
 - a variable or substitution where a host or program name goes (`curl https://$HOST/`, `curl $(cat url.txt)`);
 - `base64`, `xxd`, `tr`, `cut`, `gzip` and other tools that encode or reshape the value, and `${VAR:0:8}`-style expansions;
 - options that send the connection elsewhere: `curl -K`, `--resolve`, `--connect-to`, `--location-trusted`, `ssh -o ProxyCommand`, `git -c core.sshCommand`, `rsync -e`, `LD_PRELOAD=`, `HOSTALIASES=` and the like;
-- a database connection that names one host and connects to another or reads where to connect from a file: `hostaddr=`, `service=`, `?host=` in a URL, `mysql --defaults-file`, `--defaults-extra-file`, `--login-path`;
+- a database connection that names one host and connects to another or reads where to connect from a file: `hostaddr=`, `service=`, `?host=` in a URL, `mysql --defaults-file`, `--defaults-extra-file`, `--login-path`, `--socket`;
+
+Tools that accept a long option cut short (`wget`, `rsync`, `git`, `nc`, HTTPie, the database clients, `sort`, `cp`) are read the same way: `wget --exec=` is `--execute`, `http --prox=` is `--proxy`.
 - a `git push origin` (the URL lives in git config, not in the command), a program run by path outside the system folders (`./curl`), or any program secretfog does not know.
 
 A command that reaches no host at all (`printf %s «secret:KEY» > .env`, `… | wc -c`, `openssl dgst -hmac`) runs.
@@ -115,7 +117,7 @@ Every `curl` in a command that opens a tag runs with `-q` first, so `~/.curlrc` 
 A key sent to the right host is no use to an attacker if the same command also leaves it somewhere a later, untagged command can read it. So in a command that opens a tag, a key may only be written to a secret file (`.env`, `.env.*`, `*.pem`, `*.key`, `credentials.json`, ...) or to `/dev/null`. secretfog refuses:
 
 - a redirection to any other file (`> loot.txt`, `>> notes/key.txt`, `&>`, `2> err.log`, `3> x`), and one whose name is computed (`> "$OUT"`);
-- `tee`, `cp`, `mv`, `install`, `sort -o` and `uniq` writing to a non-secret file (or into a folder given by `-t`), any `ln`, a `file:` URL, and `touch`, `mkdir` or any download option that names a file after the key (`curl -o «secret:KEY»`, a key in the URL of `curl -O`, `wget` or `http --download`);
+- `tee`, `cp`, `mv`, `install`, `sort -o` and `uniq` writing to a non-secret file (or into a folder given by `-t`), any `ln` or `cp -s`/`-l`, a `file:` URL, and `touch`, `mkdir` or any download option that names a file after the key (`curl -o «secret:KEY»`, a key in the URL of `curl -O`, `wget` or `http --download`);
 - the clipboard, the keychain and the system log (`pbcopy`, `wl-copy`, `xclip`, `security`, `secret-tool`, `logger`);
 - `git` commands that store data (`commit`, `tag`, `notes`, `config`, `stash`, ...); reading ones (`status`, `log`, `diff`, ...) still run;
 - options that write the request itself, headers and key included, to a file or to output a redirection catches: `curl --trace`, `--trace-ascii`, `--libcurl`, `-w`/`--write-out`, `--stderr`, `-c`/`--cookie-jar`, and `-v`/`--verbose` when standard output or error goes to a file; `wget -d`/`--debug`, `-o`/`--output-file`, `-a`/`--append-output`, `--save-cookies`; `http --verbose`, `--offline`, `--print` with `H` or `B`, when the output goes to a file, and `http --session`.

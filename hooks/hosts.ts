@@ -594,7 +594,7 @@ function fileOption(args: Word[], k: number, valued: string, short: string, long
   let value: Word | undefined
   if (t.startsWith('--')) {
     const opt = t.split('=')[0] as string
-    if (long.includes(opt)) value = t.includes('=') ? w : args[k + 1]
+    if (isOption(opt, long)) value = t.includes('=') ? w : args[k + 1]
   } else {
     const { letters, rest } = shortFlags(t, valued)
     const last = letters[letters.length - 1]
@@ -650,9 +650,15 @@ function writes(name: string, args: Word[], out: Out): boolean {
     case 'mv':
     case 'install':
       for (const w of plain) if (w.tagged) out.stores.push(`${name} names a file after the key`)
-      // -t DIR: the target is not the last word.
-      if (args.some(w => /^--target-directory(?:=|$)/.test(w.text) || shortFlags(w.text, 'tSmogb').letters.includes('t'))) {
+      // -t DIR: the target is not the last word. Any group of short options
+      // with a t in it counts, whatever comes before it.
+      const shortGroup = (w: Word, letters: string) => /^-[^-]/.test(w.text) && [...letters].some(l => w.text.slice(1).includes(l))
+      if (args.some(w => isOption(w.text.split('=')[0] as string, ['--target-directory']) || shortGroup(w, 't'))) {
         out.stores.push(`${name} -t writes into a folder named by an option`)
+      }
+      // cp -s and -l make links, like ln.
+      if (name === 'cp' && args.some(w => isOption(w.text.split('=')[0] as string, ['--symbolic-link', '--link']) || shortGroup(w, 'sl'))) {
+        out.stores.push('cp -s or -l could point a secret file name at another file')
       }
       store(plain[plain.length - 1], out, name)
       return true
@@ -662,9 +668,10 @@ function writes(name: string, args: Word[], out: Out): boolean {
       return true
     case 'sort':
       for (const [k, w] of args.entries()) {
-        if (w.text === '--output') store(args[k + 1], out, 'sort -o')
-        else if (/^--output=/.test(w.text)) store({ ...w, text: w.text.slice(9) }, out, 'sort -o')
-        else {
+        const opt = w.text.split('=')[0] as string
+        if (opt.startsWith('--') && isOption(opt, ['--output'])) {
+          store(w.text.includes('=') ? { ...w, text: w.text.slice(w.text.indexOf('=') + 1) } : args[k + 1], out, 'sort -o')
+        } else {
           const { letters, rest } = shortFlags(w.text, 'koStT')
           if (letters.endsWith('o')) store(rest ? { ...w, text: rest } : args[k + 1], out, 'sort -o')
         }
@@ -834,7 +841,33 @@ function valueHost(word: Word | undefined, out: Out, bare: boolean) {
   urlHost(word.text, out, bare)
 }
 
-type OptionTable = { valued: string; long: Set<string>; hostShort?: string; hostLong?: Set<string>; refuseShort?: string; refuseLong?: Set<string> }
+// `abbrev`: the tool takes any unambiguous prefix of a long option (getopt_long,
+// argparse, git's parse-options), so --exec may be --execute.
+type OptionTable = {
+  valued: string
+  long: Set<string>
+  hostShort?: string
+  hostLong?: Set<string>
+  refuseShort?: string
+  refuseLong?: Set<string>
+  abbrev?: boolean
+}
+
+// Whether `opt` names one of `names`, written in full or, where the tool takes
+// prefixes, cut short (three characters at least, --x).
+function isOption(opt: string, names: Iterable<string>, abbrev = true): boolean {
+  for (const n of names) if (n === opt || (abbrev && opt.length >= 3 && opt.startsWith('--') && n.startsWith(opt))) return true
+  return false
+}
+
+// A cut-short long option, read as the refused or host-bearing option it may
+// stand for. Never as a plain option that takes a value: that would read the
+// next word, perhaps a URL, as its value.
+function longOption(opt: string, t: OptionTable): string {
+  if (!t.abbrev || t.long.has(opt) || t.hostLong?.has(opt) || t.refuseLong?.has(opt)) return opt
+  for (const set of [t.refuseLong, t.hostLong]) for (const n of set ?? []) if (isOption(opt, [n])) return n
+  return opt
+}
 
 // Splits a tool's arguments into positional words, handing each host-bearing
 // option's value to `onHost`. Unknown options are taken as flags with no
@@ -850,7 +883,7 @@ function options(args: Word[], t: OptionTable, out: Out, onHost: (w: Word | unde
     }
     if (text.startsWith('--')) {
       const eq = text.indexOf('=')
-      const opt = eq >= 0 ? text.slice(0, eq) : text
+      const opt = longOption(eq >= 0 ? text.slice(0, eq) : text, t)
       if (t.refuseLong?.has(opt)) out.unknown.push(`${opt} hides where the command connects`)
       const takes = t.long.has(opt) || t.hostLong?.has(opt) || t.refuseLong?.has(opt)
       const value = eq >= 0 ? { ...w, text: text.slice(eq + 1) } : takes ? args[++k] : undefined
@@ -939,6 +972,7 @@ const WGET: OptionTable = {
   ),
   refuseShort: 'eiB',
   refuseLong: new Set(['--execute', '--input-file', '--config', '--base']),
+  abbrev: true,
 }
 
 function wget(args: Word[], out: Out) {
@@ -947,9 +981,9 @@ function wget(args: Word[], out: Out) {
     const t = w.text
     if (t === '--') break
     fileOption(args, k, WGET.valued, 'OP', ['--output-document', '--directory-prefix'], out, 'wget')
-    if (t === '--output-document' || t.startsWith('--output-document=') || shortFlags(t, WGET.valued).letters.endsWith('O')) named = true
+    if (isOption(t.split('=')[0] as string, ['--output-document']) || shortFlags(t, WGET.valued).letters.endsWith('O')) named = true
     const opt = t.split('=')[0] as string
-    if (['--debug', '--output-file', '--append-output', '--save-cookies'].includes(opt)) out.stores.push(`wget ${opt} writes the request out`)
+    if (isOption(opt, ['--debug', '--output-file', '--append-output', '--save-cookies'])) out.stores.push(`wget ${opt} writes the request out`)
     else for (const letter of shortFlags(t, WGET.valued + (WGET.refuseShort ?? '')).letters) if ('doa'.includes(letter)) out.stores.push(`wget -${letter} writes the request out`)
   }
   const urls = options(args, WGET, out, () => undefined)
@@ -973,20 +1007,20 @@ function httpie(args: Word[], out: Out) {
     if (t === '--') break
     const opt = t.split('=')[0] as string
     const value = t.includes('=') ? t.slice(t.indexOf('=') + 1) : args[k + 1]?.text ?? ''
-    if (opt === '--verbose' || opt === '--offline' || opt === '--all' || /^-v+$/.test(t)) showsRequest = true
-    if ((opt === '--print' || t === '-p') && /[HB]/.test(value)) showsRequest = true
+    if (isOption(opt, ['--verbose', '--offline', '--all']) || /^-v+$/.test(t)) showsRequest = true
+    if ((isOption(opt, ['--print']) || t === '-p') && /[HB]/.test(value)) showsRequest = true
     if (/^-p[A-Za-z]+$/.test(t) && /[HB]/.test(t.slice(2))) showsRequest = true
-    if (opt === '--output' || t === '-o' || /^-o./.test(t)) toOutput = true
+    if (isOption(opt, ['--output']) || t === '-o' || /^-o./.test(t)) toOutput = true
     fileOption(args, k, HTTPIE_VALUED, 'o', ['--output', '--session', '--session-read-only'], out, 'http')
-    if (opt === '--download' || shortFlags(t, HTTPIE_VALUED).letters.includes('d')) downloads = true
-    if (opt === '--session') out.stores.push('http --session saves the request headers to a file')
+    if (isOption(opt, ['--download']) || shortFlags(t, HTTPIE_VALUED).letters.includes('d')) downloads = true
+    if (isOption(opt, ['--session', '--session-read-only'])) out.stores.push('http --session saves the request headers to a file')
   }
   if (showsRequest && toOutput) out.stores.push('http with the request shown and its output in a file writes the key there')
-  if (downloads && !args.some(w => /^(?:-o|--output)(?:=|$)|^-o./.test(w.text)) && args.some(w => w.tagged && /:\/\/|^[^\s:=@]+\.[a-z]{2,}\//i.test(w.text)))
+  if (downloads && !args.some(w => isOption(w.text.split('=')[0] as string, ['--output']) || /^-o/.test(w.text)) && args.some(w => w.tagged && /:\/\/|^[^\s:=@]+\.[a-z]{2,}\//i.test(w.text)))
     out.stores.push('http --download names the saved file after a URL that holds the key')
   const positional = options(
     args,
-    { valued: HTTPIE_VALUED, long: new Set(['--auth', '--auth-type', '--output', '--session', '--session-read-only', '--verify', '--cert', '--cert-key', '--timeout', '--print', '--pretty', '--style', '--format-options', '--default-scheme']), hostLong: new Set(['--proxy']) },
+    { valued: HTTPIE_VALUED, long: new Set(['--auth', '--auth-type', '--output', '--session', '--session-read-only', '--verify', '--cert', '--cert-key', '--timeout', '--print', '--pretty', '--style', '--format-options', '--default-scheme']), hostLong: new Set(['--proxy']), abbrev: true },
     out,
     w => {
       if (!w || w.dyn) return void out.unknown.push('a computed proxy')
@@ -1073,6 +1107,7 @@ function rsync(args: Word[], out: Out) {
       ),
       refuseShort: 'e',
       refuseLong: new Set(['--rsh', '--connect-program']),
+      abbrev: true,
     },
     out,
     () => undefined,
@@ -1153,6 +1188,7 @@ function git(args: Word[], out: Out) {
       // -u is --upload-pack for clone, fetch and pull; for push it is --set-upstream.
       refuseShort: sub.text === 'push' ? '' : 'u',
       refuseLong: new Set(['--upload-pack', '--receive-pack', '--exec']),
+      abbrev: true,
     },
     out,
     w => {
@@ -1188,7 +1224,7 @@ function git(args: Word[], out: Out) {
 function netcat(args: Word[], out: Out) {
   const positional = options(
     args,
-    { valued: 'pswiqXOIPTV', long: new Set(), hostShort: 'x', refuseShort: 'ecl', refuseLong: new Set(['--exec', '--sh-exec', '--lua-exec', '--listen']) },
+    { valued: 'pswiqXOIPTV', long: new Set(), hostShort: 'x', refuseShort: 'ecl', refuseLong: new Set(['--exec', '--sh-exec', '--lua-exec', '--listen']), abbrev: true },
     out,
     w => {
       if (!w || w.dyn) return void out.unknown.push('a computed proxy')
@@ -1237,8 +1273,22 @@ function database(name: string, args: Word[], out: Out) {
       reached = true
       continue
     }
-    if (/^--(?:defaults-file|defaults-extra-file|defaults-group-suffix|login-path)(?:=|$)/.test(t)) {
-      out.unknown.push(`${name} ${t.split('=')[0]} reads where to connect from a file`)
+    const long = t.startsWith('--') ? (t.split('=')[0] as string) : ''
+    if (long && isOption(long, ['--defaults-file', '--defaults-extra-file', '--defaults-group-suffix', '--login-path'])) {
+      out.unknown.push(`${name} ${long} reads where to connect from a file`)
+      reached = true
+      continue
+    }
+    if ((long && isOption(long, ['--socket'])) || (name !== 'psql' && /^-S/.test(t)) || (name === 'redis-cli' && t === '-s')) {
+      out.unknown.push(`${name} ${long || t} connects through a local socket`)
+      reached = true
+      continue
+    }
+    // --hos=… is --host to getopt_long.
+    if (long && long !== '--host' && isOption(long, ['--host']) && long.length >= 4) {
+      const v = t.includes('=') ? t.slice(t.indexOf('=') + 1) : args[k + 1]?.text
+      if (v === undefined || args[k + 1]?.dyn) out.unknown.push('a computed database host')
+      else for (const h of v.split(',')) addHost(h.replace(/:\d+$/, ''), out, `${name} ${long}`)
       reached = true
       continue
     }
