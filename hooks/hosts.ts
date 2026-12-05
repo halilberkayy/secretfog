@@ -637,6 +637,11 @@ const KEEPERS: Record<string, string> = {
 
 // File writes by the programs secretfog lets run.
 function writes(name: string, args: Word[], out: Out): boolean {
+  if (!['tee', 'cp', 'mv', 'install', 'ln', 'touch', 'mkdir', 'sort', 'uniq'].includes(name)) return false
+  for (const w of args) {
+    const why = computedWord(w, '')
+    if (why) out.stores.push(`${name}: ${why}`)
+  }
   const plain = args.filter(w => !w.text.startsWith('-') || w.text === '-')
   switch (name) {
     case 'tee':
@@ -874,6 +879,22 @@ function isOption(opt: string, names: Iterable<string>, abbrev = true): boolean 
   return false
 }
 
+// Why a word may be or become an option secretfog cannot read, or null: an
+// unquoted variable or substitution (it may split into options), or an option
+// whose name, or whose group of short flags before the first that takes a
+// value, is computed (--e$(x)ecute, -b$X).
+function computedWord(w: Word, valued: string): string | null {
+  if (!w.dyn) return null
+  if (!w.quoted) return `${w.text.replaceAll(DYN, '$…')}: an unquoted variable or substitution may expand into options`
+  if (!w.text.startsWith('-')) return null
+  if (w.text.startsWith('--')) return (w.text.split('=')[0] as string).includes(DYN) ? 'an option whose name is computed' : null
+  for (const c of w.text.slice(1)) {
+    if (c === DYN) return 'an option whose name is computed'
+    if (valued.includes(c)) return null
+  }
+  return null
+}
+
 // Why a long option cannot be read, or null: cut short (the tool may take it
 // as an option that takes a value, or one that reroutes), or unknown to a
 // strict table.
@@ -894,6 +915,8 @@ function options(args: Word[], t: OptionTable, out: Out, onHost: (w: Word | unde
   for (let k = 0; k < args.length; k++) {
     const w = args[k] as Word
     const text = w.text
+    const why = computedWord(w, t.valued + (t.hostShort ?? '') + (t.refuseShort ?? ''))
+    if (why) out.unknown.push(why)
     if (text === '--') {
       positional.push(...args.slice(k + 1))
       break
@@ -904,8 +927,9 @@ function options(args: Word[], t: OptionTable, out: Out, onHost: (w: Word | unde
       const why = unreadableLong(opt, t)
       if (why) out.unknown.push(why)
       const unknownLong = !t.long.has(opt) && !t.hostLong?.has(opt) && !t.refuseLong?.has(opt) && !t.flags?.has(opt)
-      if (t.single && unknownLong && eq < 0 && !opt.startsWith('--no-') && ADDRESS.test(args[k + 1]?.text ?? '')) {
-        out.unknown.push(`cannot tell whether ${args[k + 1]?.text} is the value of ${opt} or where the command connects`)
+      const next = args[k + 1]
+      if (t.single && unknownLong && eq < 0 && !opt.startsWith('--no-') && next && !next.text.startsWith('-')) {
+        out.unknown.push(`cannot tell whether ${next.text} is the value of ${opt} or where the command connects`)
       }
       if (t.refuseLong?.has(opt)) out.unknown.push(`${opt} hides where the command connects`)
       const takes = t.long.has(opt) || t.hostLong?.has(opt) || t.refuseLong?.has(opt)
@@ -913,13 +937,14 @@ function options(args: Word[], t: OptionTable, out: Out, onHost: (w: Word | unde
       if (t.hostLong?.has(opt)) onHost(value, opt)
       continue
     }
-    if (text.startsWith('-') && text.length > 1 && !w.dyn) {
+    // (A computed option name was refused above; -d"$BODY" is -d with a value.)
+    if (text.startsWith('-') && text.length > 1) {
       for (let p = 1; p < text.length; p++) {
         const letter = text[p] as string
         if (t.refuseShort?.includes(letter)) out.unknown.push(`-${letter} hides where the command connects`)
         const isKnown = t.valued.includes(letter) || t.hostShort?.includes(letter) || t.refuseShort?.includes(letter) || t.shortFlags?.includes(letter)
         if (!isKnown && t.strict) out.unknown.push(`secretfog does not know the option -${letter}`)
-        if (!isKnown && t.single && p === text.length - 1 && ADDRESS.test(args[k + 1]?.text ?? '')) {
+        if (!isKnown && t.single && p === text.length - 1 && args[k + 1] && !args[k + 1]?.text.startsWith('-')) {
           out.unknown.push(`cannot tell whether ${args[k + 1]?.text} is the value of -${letter} or where the command connects`)
         }
         if (t.valued.includes(letter) || t.hostShort?.includes(letter) || t.refuseShort?.includes(letter)) {
@@ -1244,7 +1269,7 @@ function git(args: Word[], out: Out) {
           '--force --force-with-lease --force-if-includes --tags --all --mirror --dry-run --porcelain --delete --follow-tags --atomic --verify ' +
           '--verbose --quiet --progress --set-upstream --prune --prune-tags --thin --ipv4 --ipv6 --recurse-submodules --signed --append --keep ' +
           '--unshallow --update-shallow --update-head-ok --multiple --rebase --ff --ff-only --squash --commit --edit --stat --autostash --bare ' +
-          '--single-branch --shallow-submodules --sparse --local --shared --dissociate --also-filter-submodules --remote-submodules --heads --refs --symref --exit-code --get-url'
+          '--recursive --single-branch --shallow-submodules --sparse --local --shared --dissociate --also-filter-submodules --remote-submodules --heads --refs --symref --exit-code --get-url'
         ).split(' '),
       ),
       abbrev: true,
@@ -1328,6 +1353,12 @@ function database(name: string, args: Word[], out: Out) {
   let reached = false
   for (const [k, w] of args.entries()) {
     const t = w.text
+    const computed = computedWord(w, '')
+    if (computed) {
+      out.unknown.push(`${name}: ${computed}`)
+      reached = true
+      continue
+    }
     if (/\b(?:hostaddr|service)\s*=/i.test(t) || (/^[a-z][a-z0-9+.-]*:\/\//i.test(t) && /[?&](?:host|hostaddr|service)=/i.test(t))) {
       out.unknown.push(`${name}: a connection string that names another host or a service file`)
       reached = true
