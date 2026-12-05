@@ -105,7 +105,7 @@ A command is refused when its hosts **cannot be worked out** from its own text:
 - options that send the connection elsewhere: `curl -K`, `--resolve`, `--connect-to`, `--location-trusted`, `ssh -o ProxyCommand`, `git -c core.sshCommand`, `rsync -e`, `LD_PRELOAD=`, `HOSTALIASES=` and the like;
 - a database connection that names one host and connects to another or reads where to connect from a file: `hostaddr=`, `service=`, `?host=` in a URL, `mysql --defaults-file`, `--defaults-extra-file`, `--login-path`, `--socket`;
 
-Tools that accept a long option cut short (`wget`, `rsync`, `git`, `nc`, HTTPie, the database clients, `sort`, `cp`) are read the same way: `wget --exec=` is `--execute`, `http --prox=` is `--proxy`.
+Tools that accept a long option cut short (`wget`, `rsync`, `git`, `nc`, HTTPie) refuse one in a tagged command: write the option in full. HTTPie's options are all known to secretfog and any other is refused; in `git`, an option secretfog does not know is refused when the next word is an address, since it might take that word as its value.
 - a `git push origin` (the URL lives in git config, not in the command), a program run by path outside the system folders (`./curl`), or any program secretfog does not know.
 
 A command that reaches no host at all (`printf %s «secret:KEY» > .env`, `… | wc -c`, `openssl dgst -hmac`) runs.

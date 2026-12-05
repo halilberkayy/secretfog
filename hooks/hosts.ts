@@ -851,7 +851,21 @@ type OptionTable = {
   refuseShort?: string
   refuseLong?: Set<string>
   abbrev?: boolean
+  // Options known to take no value, so that the checks below can tell them
+  // from one that would take the next word.
+  flags?: Set<string>
+  shortFlags?: string
+  // `strict`: every option of the tool is listed, and any other is refused.
+  strict?: boolean
+  // `single`: the tool reads one positional word as where it connects, so an
+  // option secretfog does not know, followed by an address, is refused: if
+  // it takes a value, the address the tool uses is another word.
+  single?: boolean
 }
+
+// A word that looks like where a tool connects: a URL, user@host:path, a
+// host name, localhost, or :port.
+const ADDRESS = /^(?:[a-z][a-z0-9+.-]*:\/\/|[^\s/:=@]+@[^\s/:]+:|(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d*)?(?:[/:?#]|$)|localhost(?::\d+)?(?:[/?#]|$)|:\d*\/)/i
 
 // Whether `opt` names one of `names`, written in full or, where the tool takes
 // prefixes, cut short (three characters at least, --x).
@@ -860,13 +874,16 @@ function isOption(opt: string, names: Iterable<string>, abbrev = true): boolean 
   return false
 }
 
-// A cut-short long option, read as the refused or host-bearing option it may
-// stand for. Never as a plain option that takes a value: that would read the
-// next word, perhaps a URL, as its value.
-function longOption(opt: string, t: OptionTable): string {
-  if (!t.abbrev || t.long.has(opt) || t.hostLong?.has(opt) || t.refuseLong?.has(opt)) return opt
-  for (const set of [t.refuseLong, t.hostLong]) for (const n of set ?? []) if (isOption(opt, [n])) return n
-  return opt
+// Why a long option cannot be read, or null: cut short (the tool may take it
+// as an option that takes a value, or one that reroutes), or unknown to a
+// strict table.
+function unreadableLong(opt: string, t: OptionTable): string | null {
+  const known = (n: string) => t.long.has(n) || t.hostLong?.has(n) || t.refuseLong?.has(n) || t.flags?.has(n)
+  if (known(opt)) return null
+  const all = [...t.long, ...(t.hostLong ?? []), ...(t.refuseLong ?? []), ...(t.flags ?? [])]
+  if (t.abbrev && all.some(n => isOption(opt, [n]))) return `${opt} is cut short; write the option in full`
+  if (t.strict && !(opt.startsWith('--no-') && known(`--${opt.slice(5)}`))) return `secretfog does not know the option ${opt}`
+  return null
 }
 
 // Splits a tool's arguments into positional words, handing each host-bearing
@@ -883,7 +900,13 @@ function options(args: Word[], t: OptionTable, out: Out, onHost: (w: Word | unde
     }
     if (text.startsWith('--')) {
       const eq = text.indexOf('=')
-      const opt = longOption(eq >= 0 ? text.slice(0, eq) : text, t)
+      const opt = eq >= 0 ? text.slice(0, eq) : text
+      const why = unreadableLong(opt, t)
+      if (why) out.unknown.push(why)
+      const unknownLong = !t.long.has(opt) && !t.hostLong?.has(opt) && !t.refuseLong?.has(opt) && !t.flags?.has(opt)
+      if (t.single && unknownLong && eq < 0 && !opt.startsWith('--no-') && ADDRESS.test(args[k + 1]?.text ?? '')) {
+        out.unknown.push(`cannot tell whether ${args[k + 1]?.text} is the value of ${opt} or where the command connects`)
+      }
       if (t.refuseLong?.has(opt)) out.unknown.push(`${opt} hides where the command connects`)
       const takes = t.long.has(opt) || t.hostLong?.has(opt) || t.refuseLong?.has(opt)
       const value = eq >= 0 ? { ...w, text: text.slice(eq + 1) } : takes ? args[++k] : undefined
@@ -894,6 +917,11 @@ function options(args: Word[], t: OptionTable, out: Out, onHost: (w: Word | unde
       for (let p = 1; p < text.length; p++) {
         const letter = text[p] as string
         if (t.refuseShort?.includes(letter)) out.unknown.push(`-${letter} hides where the command connects`)
+        const isKnown = t.valued.includes(letter) || t.hostShort?.includes(letter) || t.refuseShort?.includes(letter) || t.shortFlags?.includes(letter)
+        if (!isKnown && t.strict) out.unknown.push(`secretfog does not know the option -${letter}`)
+        if (!isKnown && t.single && p === text.length - 1 && ADDRESS.test(args[k + 1]?.text ?? '')) {
+          out.unknown.push(`cannot tell whether ${args[k + 1]?.text} is the value of -${letter} or where the command connects`)
+        }
         if (t.valued.includes(letter) || t.hostShort?.includes(letter) || t.refuseShort?.includes(letter)) {
           const attached = text.slice(p + 1)
           const value = attached ? { ...w, text: attached } : args[++k]
@@ -994,7 +1022,28 @@ function wget(args: Word[], out: Out) {
   }
 }
 
-const HTTPIE_VALUED = 'aAop'
+// HTTPie's whole option list, from httpie/cli/definition.py; argparse takes
+// prefixes, and every --OPTION also has a --no-OPTION.
+const HTTPIE_VALUED = 'aAopsP'
+const HTTPIE: OptionTable = {
+  valued: HTTPIE_VALUED,
+  long: new Set(
+    (
+      '--boundary --raw --pretty --style --response-charset --response-mime --format-options --print --history-print --output --session ' +
+      '--session-read-only --auth --auth-type --max-redirects --max-headers --timeout --verify --ssl --ciphers --cert --cert-key --cert-key-pass --default-scheme'
+    ).split(' '),
+  ),
+  hostLong: new Set(['--proxy']),
+  flags: new Set(
+    (
+      '--json --form --multipart --compress --sorted --unsorted --headers --meta --body --verbose --all --stream --download --continue --quiet ' +
+      '--ignore-netrc --offline --follow --check-status --path-as-is --chunked --ignore-stdin --help --manual --version --traceback --debug'
+    ).split(' '),
+  ),
+  shortFlags: 'jfxhmbvSdcqFI',
+  abbrev: true,
+  strict: true,
+}
 
 function httpie(args: Word[], out: Out) {
   // --verbose, --offline and --print with H or B print the request; with the
@@ -1020,7 +1069,7 @@ function httpie(args: Word[], out: Out) {
     out.stores.push('http --download names the saved file after a URL that holds the key')
   const positional = options(
     args,
-    { valued: HTTPIE_VALUED, long: new Set(['--auth', '--auth-type', '--output', '--session', '--session-read-only', '--verify', '--cert', '--cert-key', '--timeout', '--print', '--pretty', '--style', '--format-options', '--default-scheme']), hostLong: new Set(['--proxy']), abbrev: true },
+    HTTPIE,
     out,
     w => {
       if (!w || w.dyn) return void out.unknown.push('a computed proxy')
@@ -1107,6 +1156,7 @@ function rsync(args: Word[], out: Out) {
       ),
       refuseShort: 'e',
       refuseLong: new Set(['--rsh', '--connect-program']),
+      flags: new Set(['--compress', '--checksum', '--partial', '--backup']),
       abbrev: true,
     },
     out,
@@ -1181,14 +1231,24 @@ function git(args: Word[], out: Out) {
   const positional = options(
     rest,
     {
-      valued: 'bojOn',
+      valued: 'bojo',
       long: new Set(['--branch', '--origin', '--depth', '--reference', '--filter', '--shallow-since', '--shallow-exclude', '--jobs', '--template', '--separate-git-dir', '--push-option', '--server-option', '--name', '--format', '--prefix', '--output']),
       hostShort: 'c',
       hostLong: new Set(['--config']),
       // -u is --upload-pack for clone, fetch and pull; for push it is --set-upstream.
       refuseShort: sub.text === 'push' ? '' : 'u',
       refuseLong: new Set(['--upload-pack', '--receive-pack', '--exec']),
+      shortFlags: 'fnqv46dpPtlaku',
+      flags: new Set(
+        (
+          '--force --force-with-lease --force-if-includes --tags --all --mirror --dry-run --porcelain --delete --follow-tags --atomic --verify ' +
+          '--verbose --quiet --progress --set-upstream --prune --prune-tags --thin --ipv4 --ipv6 --recurse-submodules --signed --append --keep ' +
+          '--unshallow --update-shallow --update-head-ok --multiple --rebase --ff --ff-only --squash --commit --edit --stat --autostash --bare ' +
+          '--single-branch --shallow-submodules --sparse --local --shared --dissociate --also-filter-submodules --remote-submodules --heads --refs --symref --exit-code --get-url'
+        ).split(' '),
+      ),
       abbrev: true,
+      single: true,
     },
     out,
     w => {
