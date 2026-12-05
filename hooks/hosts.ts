@@ -21,7 +21,9 @@ import { HAS_TAG, isSecretPath } from './vault'
 export type Reach = { hosts: string[]; unknown: string[]; background: string[]; stores: string[]; curls: number[] }
 
 // `end`: the word's end in the whole command. `tagged`: it carries a tag.
-type Word = { text: string; dyn: boolean; glob: boolean; quoted: boolean; end: number; tagged: boolean }
+// `splits`: an expansion outside double quotes, which the shell may split
+// into several words.
+type Word = { text: string; dyn: boolean; glob: boolean; quoted: boolean; end: number; tagged: boolean; splits: boolean }
 // `op`: >, >>, >|, >&, &>, &>>, <, <>, <&, <<<; `fd`: the number written before it.
 type Redirect = { op: string; fd: string; word: Word }
 type Cmd = { words: Word[]; redirects: Redirect[] }
@@ -118,7 +120,7 @@ function remotePath(text: string, out: Out): boolean {
 // Parsing
 
 function fresh(): Word & { started: boolean } {
-  return { text: '', dyn: false, glob: false, quoted: false, started: false, end: 0, tagged: false }
+  return { text: '', dyn: false, glob: false, quoted: false, started: false, end: 0, tagged: false, splits: false }
 }
 
 // The index of the parenthesis that closes the one before `start`, with
@@ -247,7 +249,7 @@ function scan(src: string, depth: number, out: Out, base = 0): void {
 
   const endWord = () => {
     if (!w.started) return
-    const word: Word = { text: w.text, dyn: w.dyn, glob: w.glob, quoted: w.quoted, end: base + i, tagged: HAS_TAG.test(w.text) }
+    const word: Word = { text: w.text, dyn: w.dyn, glob: w.glob, quoted: w.quoted, end: base + i, tagged: HAS_TAG.test(w.text), splits: w.splits }
     if (redirect === 'heredoc') heredocs.push({ delim: w.text.replace(DYN, ''), quoted: w.quoted, stripped: isStripped })
     else if (redirect) cmd.redirects.push({ op: redirectOp, fd: redirectFd, word })
     else cmd.words.push(word)
@@ -385,6 +387,7 @@ function scan(src: string, depth: number, out: Out, base = 0): void {
       } else {
         w.text += DYN
         w.dyn = true
+        w.splits = true
         w.started = true
         i = after
       }
@@ -396,6 +399,7 @@ function scan(src: string, depth: number, out: Out, base = 0): void {
       scan(src.slice(i + 1, close), depth + 1, out, base + i + 1)
       w.text += DYN
       w.dyn = true
+      w.splits = true
       w.started = true
       i = close + 1
       continue
@@ -885,7 +889,9 @@ function isOption(opt: string, names: Iterable<string>, abbrev = true): boolean 
 // value, is computed (--e$(x)ecute, -b$X).
 function computedWord(w: Word, valued: string): string | null {
   if (!w.dyn) return null
-  if (!w.quoted) return `${w.text.replaceAll(DYN, '$…')}: an unquoted variable or substitution may expand into options`
+  if (w.splits) return `${w.text.replaceAll(DYN, '$…')}: an unquoted variable or substitution may expand into options`
+  // "$OPT", -$X, --$X: whether it is an option at all is computed.
+  if (/^-*$/.test(w.text.slice(0, w.text.indexOf(DYN)))) return `${w.text.replaceAll(DYN, '$…')}: a word that may be an option is computed`
   if (!w.text.startsWith('-')) return null
   if (w.text.startsWith('--')) return (w.text.split('=')[0] as string).includes(DYN) ? 'an option whose name is computed' : null
   for (const c of w.text.slice(1)) {
@@ -912,9 +918,13 @@ function unreadableLong(opt: string, t: OptionTable): string | null {
 // value: a value read as positional can only add a host, never hide one.
 function options(args: Word[], t: OptionTable, out: Out, onHost: (w: Word | undefined, opt: string) => void): Word[] {
   const positional: Word[] = []
+  // A value an option takes may split into more options too.
+  for (const w of args) if (w.splits) out.unknown.push(`${w.text.replaceAll(DYN, '$…')}: an unquoted variable or substitution may expand into options`)
   for (let k = 0; k < args.length; k++) {
     const w = args[k] as Word
     const text = w.text
+    // Words in the place of an option or a positional; an option's value is
+    // skipped below and may be computed.
     const why = computedWord(w, t.valued + (t.hostShort ?? '') + (t.refuseShort ?? ''))
     if (why) out.unknown.push(why)
     if (text === '--') {
@@ -1193,7 +1203,7 @@ function rsync(args: Word[], out: Out) {
   }
 }
 
-const GIT_RISKY_CONFIG = /^(?:core\.sshcommand|core\.gitproxy|core\.askpass|core\.hookspath|core\.fsmonitor|core\.editor|core\.pager|credential\..*|include\..*|includeif\..*|alias\..*|url\..*|.*\.uploadpack|.*\.receivepack|remote\..*\.(?:url|pushurl|proxy)|protocol\..*|gpg\..*program|diff\..*\.(?:command|textconv)|filter\..*)$/i
+const GIT_RISKY_CONFIG = /^(?:core\.sshcommand|core\.gitproxy|core\.askpass|core\.hookspath|core\.fsmonitor|core\.editor|core\.pager|credential\..*|include\..*|includeif\..*|alias\..*|url\..*|.*\.uploadpack|.*\.receivepack|remote\..*\.(?:url|pushurl|proxy)|protocol\..*|gpg\..*program|diff\..*\.(?:command|textconv)|filter\..*|submodule\..*)$/i
 const GIT_LOCAL = new Set(
   (
     'add commit status log diff show config init checkout switch branch tag merge rebase reset restore stash rm mv grep blame rev-parse ' +
@@ -1236,6 +1246,9 @@ function git(args: Word[], out: Out) {
   if (!sub) return
   if (sub.dyn) return void out.unknown.push('a computed git subcommand')
   const rest = args.slice(k + 1)
+  if (rest.some(w => /^--(?:recursive|recurse-submodules|remote-submodules)(?:=(?!no$)|$)/.test(w.text))) {
+    out.unknown.push(`git ${sub.text} with submodules reaches their remotes, whose URLs are in the repository`)
+  }
   if (sub.text === 'config' && !rest.some(w => /^(?:--get|--get-all|--get-regexp|--list|-l)$/.test(w.text))) out.stores.push('git config stores data in the repository')
   if (sub.text === 'config') {
     // Setting a remote URL, a URL rewrite, a proxy or an ssh command here would
