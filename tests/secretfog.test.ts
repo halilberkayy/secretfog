@@ -87,7 +87,8 @@ test('a tag in a Bash command is read from a 0600 file, never typed into the lin
   const file = writtenFor(r, 'ANTHROPIC_API_KEY')
   expect(file?.path).toMatch(CALL_FILE('ANTHROPIC_API_KEY'))
   expect(file?.value).toBe(KEY)
-  expect(command).toBe(`curl -H "x-api-key: $(cat '${file?.path}')" https://api.anthropic.com`)
+  // -q first: curl reads no ~/.curlrc.
+  expect(command).toBe(`curl -q -H "x-api-key: $(cat '${file?.path}')" https://api.anthropic.com`)
   expect(command).not.toContain(KEY)
   // The file was gone as soon as the command returned.
   expect(r.files.size).toBe(0)
@@ -196,7 +197,7 @@ test('the Turkish tag of earlier versions still opens, in Bash and in .env files
   r.tool = e => ({ result: { stdout: e.command ? `sent ${KEY}` : '', stderr: '' } })
 
   const ran = await $.tool.call({ tool: 'Bash', command: `curl -H "x-api-key: ${oldTag('ANTHROPIC_API_KEY')}" https://api.anthropic.com` })
-  expect(r.calls[0]?.command).toBe(`curl -H "x-api-key: $(cat '${writtenFor(r, 'ANTHROPIC_API_KEY')?.path}')" https://api.anthropic.com`)
+  expect(r.calls[0]?.command).toBe(`curl -q -H "x-api-key: $(cat '${writtenFor(r, 'ANTHROPIC_API_KEY')?.path}')" https://api.anthropic.com`)
   // What comes back is written with the new tag.
   expect((ran.result as { stdout: string }).stdout).toBe(`sent ${tag('ANTHROPIC_API_KEY')}`)
 

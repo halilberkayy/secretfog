@@ -96,7 +96,7 @@ test('a value file exists while its command runs and is gone once it ends', asyn
     seen.push(...r.files.keys())
     return { result: { stdout: '200', stderr: '' } }
   }
-  await bash($, `curl -s -o /dev/null -w '%{http_code}' https://api.anthropic.com/v1/models -H "x-api-key: ${T}"`)
+  await bash($, `curl -s -o /dev/null https://api.anthropic.com/v1/models -H "x-api-key: ${T}"`)
   expect(seen).toHaveLength(1)
   expect(r.files.has(seen[0] as string)).toBe(false)
   expect(r.removed).toContain((seen[0] as string).slice(0, (seen[0] as string).lastIndexOf('/')))

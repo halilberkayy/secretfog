@@ -13,7 +13,8 @@ export function out(stdout: string) {
 // Everything beneath the plugin a test needs, registered before the first
 // call on $: the host's TMPDIR and platform, mktemp, the 0600 writes and the
 // clipboard, the tool itself (answering through `tool`), and what a prompt became.
-export function rig(on: Parameters<TestBody>[1]) {
+// `cwd: null`: nothing answers $.session.cwd(), as when it fails.
+export function rig(on: Parameters<TestBody>[1], options: { cwd?: string | null } = {}) {
   const r = {
     files: new Map<string, string>(),
     calls: [] as Call[],
@@ -28,6 +29,7 @@ export function rig(on: Parameters<TestBody>[1]) {
   on('ui.toast', () => ({ value: undefined }) as never)
   on('env.get', () => ({ value: '/tmp/' }) as never)
   on('session.info', () => ({ value: { platform: 'macos' } }) as never)
+  if (options.cwd !== null) on('session.cwd', () => ({ value: options.cwd ?? '/home/me/project' }) as never)
   on('process.run', (_$, e: Run) => {
     r.runs.push(e)
     if (e.argv[0] === '/usr/bin/pbpaste') return out(r.clipboard) as never

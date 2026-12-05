@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-05
+
+### Security
+
+- A command that opens a tag may write the key only to a secret file (`.env`, `*.pem`, `credentials.json`, ...) or `/dev/null`. Redirections to other files, `tee`, `cp`, `sort -o` and the like, file names built from the key, the clipboard, the keychain, the system log and git commands that store data are refused. Before, `printf %s «secret:KEY» > loot.txt` or `| tee loot.txt` ran and left the key where a later, untagged command could read it and send it anywhere. A download tool's response may still be saved (`curl -o out.json`, `curl … > out.json`).
+- Options that write the request itself, the key among its headers, to a file or to output a redirection catches are refused in a tagged command: `curl --trace`, `--trace-ascii`, `--libcurl`, `-w`/`--write-out`, `--stderr`, `-c`, and `-v` with its output redirected; `wget -d`, `-o`, `-a`, `--save-cookies`; HTTPie `--verbose`, `--offline` and `--print` with request parts when the output goes to a file, and `--session`.
+- Every `curl` in a tagged command runs with `-q` first, so a planted `~/.curlrc` cannot add a proxy or another URL.
+- Database clients: `hostaddr=`, `service=`, a `host`, `hostaddr` or `service` in a URL's query, `host = x` with spaces, `mysql --defaults-file`, `--defaults-extra-file`, `--defaults-group-suffix` and `--login-path` are refused as unreadable. Before, `psql "host=allowed hostaddr=other"` and `psql "service=prod"` passed as the allowed host or as localhost.
+- The folder guard reads relative paths from the folder the session is in now. When the session sits in the temp folder or a folder above it, every command but a plain `cd` out of it is refused. Before, a session moved into `/tmp` or `/` could glob the value folder with a relative path.
+
 ## [1.1.0] - 2026-12-05
 
 ### Security
@@ -53,6 +63,7 @@ First public release.
 - The Turkish tag of earlier private versions still opens.
 - Test suite (67 tests) run by `claude plugin test`, and CI on Ubuntu and macOS.
 
+[1.1.1]: https://github.com/halilberkayy/secretfog/releases/tag/v1.1.1
 [1.1.0]: https://github.com/halilberkayy/secretfog/releases/tag/v1.1.0
 [1.0.1]: https://github.com/halilberkayy/secretfog/releases/tag/v1.0.1
 [1.0.0]: https://github.com/halilberkayy/secretfog/releases/tag/v1.0.0

@@ -123,6 +123,7 @@ test('a failed mktemp is tried again, a failed command is masked like any other,
   on('ui.toast', () => ({ value: undefined }) as never)
   on('env.get', () => ({ value: '/tmp/' }) as never)
   on('session.info', () => ({ value: { platform: 'macos' } }) as never)
+  on('session.cwd', () => ({ value: '/home/me/project' }) as never)
   on('process.run', (_$, e: Run) => {
     if (e.argv[0] === '/usr/bin/pbpaste') return ran(0, V) as never
     if (e.argv[0] === '/usr/bin/mktemp') return (mktempWorks ? ran(0, '/tmp/claude-secretfog.TEST1234\n') : ran(1, '')) as never

@@ -103,9 +103,24 @@ A command is refused when its hosts **cannot be worked out** from its own text:
 - a variable or substitution where a host or program name goes (`curl https://$HOST/`, `curl $(cat url.txt)`);
 - `base64`, `xxd`, `tr`, `cut`, `gzip` and other tools that encode or reshape the value, and `${VAR:0:8}`-style expansions;
 - options that send the connection elsewhere: `curl -K`, `--resolve`, `--connect-to`, `--location-trusted`, `ssh -o ProxyCommand`, `git -c core.sshCommand`, `rsync -e`, `LD_PRELOAD=`, `HOSTALIASES=` and the like;
+- a database connection that names one host and connects to another or reads where to connect from a file: `hostaddr=`, `service=`, `?host=` in a URL, `mysql --defaults-file`, `--defaults-extra-file`, `--login-path`;
 - a `git push origin` (the URL lives in git config, not in the command), a program run by path outside the system folders (`./curl`), or any program secretfog does not know.
 
 A command that reaches no host at all (`printf %s «secret:KEY» > .env`, `… | wc -c`, `openssl dgst -hmac`) runs.
+
+Every `curl` in a command that opens a tag runs with `-q` first, so `~/.curlrc` is not read: a config file planted earlier cannot add a proxy or another URL to the request.
+
+### Where a key may be written
+
+A key sent to the right host is no use to an attacker if the same command also leaves it somewhere a later, untagged command can read it. So in a command that opens a tag, a key may only be written to a secret file (`.env`, `.env.*`, `*.pem`, `*.key`, `credentials.json`, ...) or to `/dev/null`. secretfog refuses:
+
+- a redirection to any other file (`> loot.txt`, `>> notes/key.txt`, `&>`, `2> err.log`, `3> x`), and one whose name is computed (`> "$OUT"`);
+- `tee`, `cp`, `mv`, `ln`, `install`, `sort -o` and `uniq` writing to a non-secret file, and `touch`, `mkdir` or any download option that names a file after the key (`curl -o «secret:KEY»`, a key in the URL of `curl -O`, `wget` or `http --download`);
+- the clipboard, the keychain and the system log (`pbcopy`, `wl-copy`, `xclip`, `security`, `secret-tool`, `logger`);
+- `git` commands that store data (`commit`, `tag`, `notes`, `config`, `stash`, ...); reading ones (`status`, `log`, `diff`, ...) still run;
+- options that write the request itself, headers and key included, to a file or to output a redirection catches: `curl --trace`, `--trace-ascii`, `--libcurl`, `-w`/`--write-out`, `--stderr`, `-c`/`--cookie-jar`, and `-v`/`--verbose` when standard output or error goes to a file; `wget -d`/`--debug`, `-o`/`--output-file`, `-a`/`--append-output`, `--save-cookies`; `http --verbose`, `--offline`, `--print` with `H` or `B`, when the output goes to a file, and `http --session`.
+
+A download tool's **response** may still be saved: `curl -o out.json`, `curl … > out.json`, `curl -D headers.txt` (the response's headers), `wget -O page.html`, `http … > out.json`. `curl -v` with its output on screen is fine too, since secretfog masks what comes back. This holds for every key, `*` included.
 
 Default hosts, by key type:
 
@@ -142,6 +157,8 @@ So that no other command can read those files while they exist, secretfog refuse
 - a glob, a listing or a search over the temp folder or any folder above it: `cat $TMPDIR/*/*/*`, `ls /tmp`, `find / -name …`, `grep -r … /var/folders`, `tar … /tmp`, the same through `/private/…`, `~/../..`, `$HOME/../..` or `..` from the working folder;
 - the temp folder reached another way: a variable or substitution followed by a glob or `..` (`D=/tmp; cat $D/*/*`, `$(dirname $(mktemp -u))/*`), changing into a computed folder and listing it, or code that asks for it (`tempfile.gettempdir()`, `os.tmpdir()`, `process.env.TMPDIR`);
 - tools that search the whole disk by name (`locate`, `mdfind`).
+
+Relative paths are read from the folder the session is in now, which an earlier `cd` may have moved: `cat */*/*` from `/tmp` is refused like `cat /tmp/*/*/*`. When the session itself sits in the temp folder or a folder above it (`/`, `/tmp`, `/var`), every command is refused except a plain `cd` to a folder outside it, since a bare `ls`, `grep -r .` or a script listing its own folder would read the temp folder with no path to check.
 
 A specific file in the temp folder (`cat /tmp/notes.txt`, `$TMPDIR/report.json`) is fine. Like the host check, the guard reads the command's text and refuses when in doubt.
 
@@ -204,7 +221,8 @@ Once a value is in the vault, it is replaced by its tag wherever it shows up aga
 - A detected value is replaced by its tag before the prompt is stored or sent, and in every tool result, attachment and hook message before the model reads it. The transcript on disk holds the tag.
 - Values live in the mod's memory, not in Claude Code's shared plugin state that other plugins can read.
 - To use a value in a shell command, secretfog writes it to a file created with `umask 077` (mode `0600`) in a folder made for that one command (mode `0700`, random name), passing the value on stdin, never as an argument. The command reads it with `$(cat '<file>')`, so the value is not in the command line, the permission prompt, `ps` output or the transcript. The folder is deleted as soon as the command returns, and a tagged command that would keep running in the background is refused, so no value file outlives its command.
-- Any Bash command, with a tag or without, that could read those files is refused: one that names the folder, or globs, lists or searches the temp folder or a folder above it (see [Where the values are kept](#where-the-values-are-kept)).
+- Any Bash command, with a tag or without, that could read those files is refused: one that names the folder, or globs, lists or searches the temp folder or a folder above it, from an absolute path or from the folder the session is in (see [Where the values are kept](#where-the-values-are-kept)).
+- A command that opens a tag may write the key only to a secret file or `/dev/null`. Other files, the clipboard, the keychain, git and options that log the request are refused, so the key is not left where a later, untagged command could pick it up (see [Where a key may be written](#where-a-key-may-be-written)). A download tool's response may still be saved.
 - Tags are refused where they would be unsafe: inside an MCP tool's input, in a non-secret file, inside a quoted heredoc, and inside the quoted script of `bash -c`, `eval` or `ssh`, where a second shell would parse the value again.
 - A tag opens in a Bash command only when every host the command reaches is on that key's list, and only when those hosts can be read from the command itself. A prompt injection that asks for the key to be sent to its own server, through a second URL, a proxy, a redirect-style URL (`https://api.anthropic.com@attacker.example/`), a subshell, a `$(...)`, an env assignment, a pipe into a shell or an encoding, is refused before the value is even written to its file. Only the user, typing `/vault` at the prompt, can add a host.
 - The temp folder that holds the per-command folders is deleted when you `/vault clear`, when the mod reloads, and when the session ends.
@@ -216,7 +234,7 @@ Once a value is in the vault, it is replaced by its tag wherever it shows up aga
 
 - **Detection is pattern-based.** A key in a format it does not know, a short password, or a value split across lines can get through. Long random tokens are caught well; short ones (20 to 24 characters) with no name around them are missed more often. Use `/vault NAME` for anything that matters, so the value never goes through the prompt at all.
 - **A host on the list can pass the key on.** secretfog checks where a command sends the key, not what that host does with it. A host that echoes it back, stores it somewhere public (a gist, a pastebin-style API, a log the attacker can read), redirects to another host (`curl -L` and `wget` follow redirects and may carry custom headers along), or proxies it is trusted as far as secretfog is concerned. Keep host lists short, and be careful with `*` and broad wildcards.
-- **It reads the command, not the machine.** The host check judges the text of the command. A proxy, host alias or redirect set up outside it is not seen: `~/.curlrc`, `~/.ssh/config`, git config, `/etc/hosts`, proxy variables in your shell profile, or a program called `curl` earlier on your `PATH`. The host check applies only to commands that carry a tag, so an injection that first plants one of these, then asks for an ordinary call to an allowed host, can still redirect the key.
+- **It reads the command, not the machine.** The host check judges the text of the command. A proxy, host alias or redirect set up outside it is not seen: `~/.ssh/config`, git config, `/etc/hosts`, proxy variables in your shell profile, or a program called `curl` earlier on your `PATH`. (`~/.curlrc` is the exception: secretfog adds `-q` to every `curl` in a tagged command, so it is not read.) The host check applies only to commands that carry a tag, so an injection that first plants one of these, then asks for an ordinary call to an allowed host, can still redirect the key.
 - **Transformed output is not fully covered.** Encoders and cutting tools are refused in a tagged command, but not every way to print part of a value is (`printf '%.6s'`, `head -c`, `grep -o`). A piece of a value that reaches the output is not masked, and the model could pass it on in a later, untagged command.
 - **It is not a sandbox.** Claude runs commands with your permissions. secretfog makes leaking a key through a tag much harder, and it stops accidental exposure. It does not stop a determined attacker who can run arbitrary untagged commands on your machine. The folder guard reads command text only: a script file whose contents it does not see, or a process already running in the background, could still read a value file in the moments a tagged command runs. A `.env` file Claude wrote holds the value in plain text, and any command may read it. Review the commands you approve, especially in modes that skip the permission prompt.
 - **The value is on disk while a command that uses it runs**, in a `0600` file under your temp folder, and in any `.env` file Claude writes. Anyone with access to your user account can read them then.

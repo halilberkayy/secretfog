@@ -12,17 +12,26 @@
 
 // `background`: what would leave part of the command running after it returns
 // (a lone &, nohup, setsid, ...); a command that opens a tag must not.
-export type Reach = { hosts: string[]; unknown: string[]; background: string[] }
+// `stores`: why the command would write a key where a later command could read
+// it (a file that is not a secret file, the clipboard, a git commit, a request
+// log). `curls`: where to put -q in the command, right after each curl, so no
+// ~/.curlrc is read.
+import { HAS_TAG, isSecretPath } from './vault'
 
-type Word = { text: string; dyn: boolean; glob: boolean; quoted: boolean }
-type Cmd = { words: Word[]; redirects: Word[] }
-type Out = { cmds: Cmd[]; unknown: string[]; hosts: Set<string>; background: string[] }
+export type Reach = { hosts: string[]; unknown: string[]; background: string[]; stores: string[]; curls: number[] }
+
+// `end`: the word's end in the whole command. `tagged`: it carries a tag.
+type Word = { text: string; dyn: boolean; glob: boolean; quoted: boolean; end: number; tagged: boolean }
+// `op`: >, >>, >|, >&, &>, &>>, <, <>, <&, <<<; `fd`: the number written before it.
+type Redirect = { op: string; fd: string; word: Word }
+type Cmd = { words: Word[]; redirects: Redirect[] }
+type Out = { cmds: Cmd[]; unknown: string[]; hosts: Set<string>; background: string[]; stores: string[]; curls: number[]; cmd?: Cmd; program?: string }
 
 // Stands for a part of a word only known when the command runs.
 const DYN = '\u0000'
 
 export function reach(command: string): Reach {
-  const out: Out = { cmds: [], unknown: [], hosts: new Set(), background: [] }
+  const out: Out = { cmds: [], unknown: [], hosts: new Set(), background: [], stores: [], curls: [] }
   try {
     scan(command, 0, out)
     for (const cmd of out.cmds) classify(cmd, out)
@@ -32,7 +41,13 @@ export function reach(command: string): Reach {
   }
   // A command the parser could not read whole may hide a lone & from it.
   if (out.unknown.length > 0 && LONE_AMPERSAND.test(command)) out.background.push('&')
-  return { hosts: [...out.hosts], unknown: [...new Set(out.unknown)], background: [...new Set(out.background)] }
+  return {
+    hosts: [...out.hosts],
+    unknown: [...new Set(out.unknown)],
+    background: [...new Set(out.background)],
+    stores: [...new Set(out.stores)],
+    curls: [...new Set(out.curls)].sort((a, b) => a - b),
+  }
 }
 
 const LONE_AMPERSAND = /(?<![&|>])&(?![&>])/
@@ -101,7 +116,7 @@ function remotePath(text: string, out: Out): boolean {
 // Parsing
 
 function fresh(): Word & { started: boolean } {
-  return { text: '', dyn: false, glob: false, quoted: false, started: false }
+  return { text: '', dyn: false, glob: false, quoted: false, started: false, end: 0, tagged: false }
 }
 
 // The index of the parenthesis that closes the one before `start`, with
@@ -178,7 +193,7 @@ const MAX_DEPTH = 8
 // A `$` at src[i] (unquoted or inside double quotes): what it expands to is
 // only known at run time. Command substitutions are parsed as commands.
 // Returns the index after it, or -1 when it cannot be read.
-function dollar(src: string, i: number, depth: number, out: Out): number {
+function dollar(src: string, i: number, depth: number, out: Out, base: number): number {
   const next = src[i + 1]
   if (src.startsWith('$((', i)) {
     const end = closeParen(src, i + 3, 2)
@@ -190,7 +205,7 @@ function dollar(src: string, i: number, depth: number, out: Out): number {
   if (next === '(') {
     const end = closeParen(src, i + 2)
     if (end < 0) return -1
-    scan(src.slice(i + 2, end), depth + 1, out)
+    scan(src.slice(i + 2, end), depth + 1, out, base + i + 2)
     return end + 1
   }
   if (next === '{') {
@@ -215,7 +230,7 @@ const NOT_COMMANDS = new Set(['for', 'select', 'case'])
 
 // Splits `src` into simple commands (out.cmds), parsing every command
 // substitution, process substitution and subshell it holds.
-function scan(src: string, depth: number, out: Out): void {
+function scan(src: string, depth: number, out: Out, base = 0): void {
   if (depth > MAX_DEPTH) {
     out.unknown.push('commands nested too deep')
     return
@@ -223,14 +238,16 @@ function scan(src: string, depth: number, out: Out): void {
   let cmd: Cmd = { words: [], redirects: [] }
   let w = fresh()
   let redirect: false | 'file' | 'heredoc' | 'herestring' = false
+  let redirectOp = ''
+  let redirectFd = ''
   let isStripped = false
   const heredocs: Array<{ delim: string; quoted: boolean; stripped: boolean }> = []
 
   const endWord = () => {
     if (!w.started) return
-    const word: Word = { text: w.text, dyn: w.dyn, glob: w.glob, quoted: w.quoted }
+    const word: Word = { text: w.text, dyn: w.dyn, glob: w.glob, quoted: w.quoted, end: base + i, tagged: HAS_TAG.test(w.text) }
     if (redirect === 'heredoc') heredocs.push({ delim: w.text.replace(DYN, ''), quoted: w.quoted, stripped: isStripped })
-    else if (redirect) cmd.redirects.push(word)
+    else if (redirect) cmd.redirects.push({ op: redirectOp, fd: redirectFd, word })
     else cmd.words.push(word)
     redirect = false
     w = fresh()
@@ -330,7 +347,7 @@ function scan(src: string, depth: number, out: Out): void {
           w.text += src[j + 1] ?? ''
           j += 2
         } else if (d === '$') {
-          const after = dollar(src, j, depth, out)
+          const after = dollar(src, j, depth, out, base)
           if (after < 0) return fail('an unclosed substitution')
           if (after === 0) {
             w.text += '$'
@@ -342,7 +359,7 @@ function scan(src: string, depth: number, out: Out): void {
           }
         } else if (d === '`') {
           const close = closeBacktick(src, j + 1)
-          scan(src.slice(j + 1, close), depth + 1, out)
+          scan(src.slice(j + 1, close), depth + 1, out, base + j + 1)
           w.text += DYN
           w.dyn = true
           j = close + 1
@@ -357,7 +374,7 @@ function scan(src: string, depth: number, out: Out): void {
       continue
     }
     if (c === '$') {
-      const after = dollar(src, i, depth, out)
+      const after = dollar(src, i, depth, out, base)
       if (after < 0) return fail('an unclosed substitution')
       if (after === 0) {
         w.text += '$'
@@ -374,7 +391,7 @@ function scan(src: string, depth: number, out: Out): void {
     if (c === '`') {
       const close = closeBacktick(src, i + 1)
       if (close < 0) return fail('an unclosed backtick')
-      scan(src.slice(i + 1, close), depth + 1, out)
+      scan(src.slice(i + 1, close), depth + 1, out, base + i + 1)
       w.text += DYN
       w.dyn = true
       w.started = true
@@ -385,7 +402,7 @@ function scan(src: string, depth: number, out: Out): void {
       // Process substitution: a command whose output or input is a path.
       const end = closeParen(src, i + 2)
       if (end < 0) return fail('an unclosed process substitution')
-      scan(src.slice(i + 2, end), depth + 1, out)
+      scan(src.slice(i + 2, end), depth + 1, out, base + i + 2)
       w.text += DYN
       w.dyn = true
       w.started = true
@@ -421,7 +438,9 @@ function scan(src: string, depth: number, out: Out): void {
         // &> and &>>: both streams to a file.
         endWord()
         redirect = 'file'
-        i += src[i + 2] === '>' ? 3 : 2
+        redirectFd = ''
+        redirectOp = src[i + 2] === '>' ? '&>>' : '&>'
+        i += redirectOp.length
         continue
       }
       if (src[i + 1] === '&') {
@@ -437,8 +456,13 @@ function scan(src: string, depth: number, out: Out): void {
     }
     if (c === '<' || c === '>') {
       // A number right before it names a file descriptor, not a word.
-      if (w.started && /^\d+$/.test(w.text) && !w.quoted && !w.dyn) w = fresh()
+      let fd = ''
+      if (w.started && /^\d+$/.test(w.text) && !w.quoted && !w.dyn) {
+        fd = w.text
+        w = fresh()
+      }
       endWord()
+      const start = i
       if (src.startsWith('<<<', i)) {
         redirect = 'herestring'
         i += 3
@@ -451,6 +475,8 @@ function scan(src: string, depth: number, out: Out): void {
         i++
         if (src[i] === '>' || src[i] === '|' || src[i] === '&' || (c === '<' && src[i] === '>')) i++
       }
+      redirectOp = src.slice(start, i)
+      redirectFd = fd
       continue
     }
     // An ordinary character.
@@ -472,7 +498,7 @@ const LOCAL = new Set(
     'printf echo cat tee head tail wc sort uniq grep egrep fgrep rg jq yq test [ [[ true false : cd pushd popd ' +
     'mkdir cp mv rm touch chmod chown ln ls pwd unset read sleep wait diff cmp comm ' +
     'sha1sum sha224sum sha256sum sha384sum sha512sum shasum md5 md5sum cksum b2sum column paste fold fmt nl expand unexpand ' +
-    'dirname basename realpath readlink date mktemp pbcopy wl-copy printenv seq stat du df security'
+    'dirname basename realpath readlink date mktemp printenv seq stat du df'
   ).split(' '),
 )
 const INTERPRETERS = new Set(
@@ -523,16 +549,120 @@ const HOST_OPTION = /^--?[a-z0-9-]*(?:url|host|api|endpoint|server|base|registry
 
 function classify(cmd: Cmd, out: Out) {
   for (const r of cmd.redirects) {
-    const tcp = /^\/dev\/(?:tcp|udp)\/([^/]*)\//.exec(r.text)
-    if (tcp) addHost(tcp[1] as string, out, r.text)
+    const tcp = /^\/dev\/(?:tcp|udp)\/([^/]*)\//.exec(r.word.text)
+    if (tcp) addHost(tcp[1] as string, out, r.word.text)
   }
+  out.cmd = cmd
+  out.program = undefined
   const words = [...cmd.words]
   while (words.length > 0 && KEYWORDS.has(words[0]?.text as string) && !words[0]?.quoted) words.shift()
-  if (words.length === 0) return
-  if (NOT_COMMANDS.has(words[0]?.text as string)) return
-  while (words.length > 0 && assignment(words[0] as Word, out)) words.shift()
-  if (words.length === 0) return
-  run(words, out, 0)
+  if (words.length > 0 && !NOT_COMMANDS.has(words[0]?.text as string)) {
+    while (words.length > 0 && assignment(words[0] as Word, out)) words.shift()
+    if (words.length > 0) run(words, out, 0)
+  }
+  outputs(cmd, out)
+}
+
+// Where a value may be written: a secret file, or nowhere a later command
+// could read it from.
+const SINK = /^\/dev\/(?:null|stdout|stderr|fd\/[12])$/
+// Tools whose standard output is the server's response, not what was sent.
+const RESPONSE_OUT = new Set(['curl', 'wget', 'http', 'https', 'xh', 'xhs'])
+
+function store(word: Word | undefined, out: Out, how: string) {
+  if (!word) return
+  if (word.tagged) return void out.stores.push(`${how} names a file after the key`)
+  if (word.dyn) return void out.stores.push(`${how} writes to a computed file`)
+  if (SINK.test(word.text) || isSecretPath(word.text)) return
+  out.stores.push(`${how} writes to ${word.text}, which is not a secret file`)
+}
+
+// The value of an option that names a file: refused when the key is in the name.
+// The letters of a group of short options (-sSo), up to the first that takes
+// a value; `rest` is that value when it is written on (-ofile).
+function shortFlags(t: string, valued: string): { letters: string; rest: string } {
+  if (!/^-[A-Za-z]/.test(t) || t.startsWith('--')) return { letters: '', rest: '' }
+  for (let i = 1; i < t.length; i++) if (valued.includes(t[i] as string)) return { letters: t.slice(1, i + 1), rest: t.slice(i + 1) }
+  return { letters: t.slice(1), rest: '' }
+}
+
+function fileOption(args: Word[], k: number, valued: string, short: string, long: string[], out: Out, how: string) {
+  const w = args[k] as Word
+  const t = w.text
+  let value: Word | undefined
+  if (t.startsWith('--')) {
+    const opt = t.split('=')[0] as string
+    if (long.includes(opt)) value = t.includes('=') ? w : args[k + 1]
+  } else {
+    const { letters, rest } = shortFlags(t, valued)
+    const last = letters[letters.length - 1]
+    if (last && short.includes(last)) value = rest ? w : args[k + 1]
+  }
+  if (value?.tagged) out.stores.push(`${how} names a file after the key`)
+}
+
+// An output redirection to a file (not to another descriptor, not to /dev/null).
+const toFile = (r: Redirect) =>
+  (r.op.includes('>') || r.op === '<>') && !((r.op === '>&' || r.op === '<&') && /^(?:\d+|-)$/.test(r.word.text)) && !SINK.test(r.word.text)
+
+function outputs(cmd: Cmd, out: Out) {
+  for (const r of cmd.redirects) {
+    if (!toFile(r)) continue
+    // A download tool's standard output is the response: `curl … > out.json`.
+    const isStdout = (r.fd === '' || r.fd === '1') && !r.op.startsWith('&') && r.op !== '>&' && r.op !== '<>'
+    if (isStdout && out.program && RESPONSE_OUT.has(out.program) && !r.word.tagged && !r.word.dyn) continue
+    store(r.word, out, `${r.fd}${r.op}`)
+  }
+}
+
+const redirected = (out: Out) => (out.cmd?.redirects ?? []).some(toFile)
+
+// Programs that keep what they are given where a later command can read it.
+const KEEPERS: Record<string, string> = {
+  pbcopy: 'copies it to the clipboard',
+  'wl-copy': 'copies it to the clipboard',
+  xclip: 'copies it to the clipboard',
+  xsel: 'copies it to the clipboard',
+  clip: 'copies it to the clipboard',
+  security: 'stores it in the keychain',
+  'secret-tool': 'stores it in the keyring',
+  keyctl: 'stores it in the kernel keyring',
+  logger: 'writes it to the system log',
+  'systemd-cat': 'writes it to the system log',
+  wall: 'sends it to every terminal',
+  write: 'sends it to another terminal',
+}
+
+// File writes by the programs secretfog lets run.
+function writes(name: string, args: Word[], out: Out): boolean {
+  const plain = args.filter(w => !w.text.startsWith('-') || w.text === '-')
+  switch (name) {
+    case 'tee':
+      for (const w of plain) store(w, out, 'tee')
+      return true
+    case 'cp':
+    case 'mv':
+    case 'ln':
+    case 'install':
+      for (const w of plain) if (w.tagged) out.stores.push(`${name} names a file after the key`)
+      store(plain[plain.length - 1], out, name)
+      return true
+    case 'touch':
+    case 'mkdir':
+      for (const w of plain) if (w.tagged) out.stores.push(`${name} names a file after the key`)
+      return true
+    case 'sort':
+      for (const [k, w] of args.entries()) {
+        if (w.text === '-o' || w.text === '--output') store(args[k + 1], out, 'sort -o')
+        else if (/^--output=/.test(w.text)) store({ ...w, text: w.text.slice(9) }, out, 'sort -o')
+        else if (/^-o./.test(w.text)) store({ ...w, text: w.text.slice(2) }, out, 'sort -o')
+      }
+      return true
+    case 'uniq':
+      store(plain[1], out, 'uniq')
+      return true
+  }
+  return false
 }
 
 // Skips a wrapper's options; `valued` names those that take a value.
@@ -558,6 +688,11 @@ function run(words: Word[], out: Out, hops: number): void {
   const name = program(first)
   const args = words.slice(1)
   if (BACKGROUND.has(name)) out.background.push(name)
+  out.program = name
+  if (name === 'curl' && args[0]?.text !== '-q' && args[0]?.text !== '--disable') out.curls.push(first.end)
+  const keeper = KEEPERS[name]
+  if (keeper) return void out.stores.push(`${name} ${keeper}`)
+  if (writes(name, args, out)) return
 
   // Wrappers: the program they run is what counts.
   switch (name) {
@@ -748,8 +883,32 @@ const CURL: OptionTable = {
   refuseLong: new Set(['--config', '--connect-to', '--resolve', '--location-trusted']),
 }
 
+// Options that write the request itself (its headers, the key among them, or
+// its URL) to a file or to output a redirection can catch.
+const CURL_LEAKS = new Set(['--libcurl', '--write-out', '--stderr', '--cookie-jar'])
+
 function curl(args: Word[], out: Out) {
+  let verbose = false
+  let remoteName = false
+  for (const [k, w] of args.entries()) {
+    const t = w.text
+    if (t === '--') break
+    fileOption(args, k, CURL.valued, 'oD', ['--output', '--dump-header', '--output-dir', '--etag-save', '--hsts', '--alt-svc'], out, 'curl')
+    if (t === '--remote-name' || t === '--remote-name-all' || t === '--remote-header-name' || /[OJ]/.test(shortFlags(t, CURL.valued).letters)) remoteName = true
+    if (t.startsWith('--')) {
+      const opt = t.split('=')[0] as string
+      if (opt.startsWith('--trace') || CURL_LEAKS.has(opt)) out.stores.push(`curl ${opt} writes the request out`)
+      if (opt === '--verbose') verbose = true
+    } else {
+      const { letters } = shortFlags(t, CURL.valued + (CURL.hostShort ?? '') + (CURL.refuseShort ?? ''))
+      if (letters.includes('v')) verbose = true
+      if (letters.includes('w')) out.stores.push('curl -w can print the request URL and headers')
+      if (letters.includes('c')) out.stores.push('curl -c writes cookies to a file')
+    }
+  }
+  if (verbose && redirected(out)) out.stores.push('curl -v with its output sent to a file writes the request headers there')
   const positional = options(args, CURL, out, w => valueHost(w, out, true))
+  if (remoteName && positional.some(w => w.tagged)) out.stores.push('curl -O names the saved file after a URL that holds the key')
   for (const w of positional) {
     if (w.dyn && /^[^/?#]*\u0000/.test(w.text.replace(/^[a-z][a-z0-9+.-]*:\/\//i, ''))) out.unknown.push('a computed URL')
     else if (w.glob && /^[^/]*[{[]/.test(w.text.replace(/^[a-z][a-z0-9+.-]*:\/\//i, ''))) out.unknown.push('a URL pattern in the host')
@@ -771,16 +930,51 @@ const WGET: OptionTable = {
 }
 
 function wget(args: Word[], out: Out) {
-  for (const w of options(args, WGET, out, () => undefined)) {
+  let named = false
+  for (const [k, w] of args.entries()) {
+    const t = w.text
+    if (t === '--') break
+    fileOption(args, k, WGET.valued, 'OP', ['--output-document', '--directory-prefix'], out, 'wget')
+    if (t === '--output-document' || t.startsWith('--output-document=') || shortFlags(t, WGET.valued).letters.endsWith('O')) named = true
+    const opt = t.split('=')[0] as string
+    if (['--debug', '--output-file', '--append-output', '--save-cookies'].includes(opt)) out.stores.push(`wget ${opt} writes the request out`)
+    else for (const letter of shortFlags(t, WGET.valued + (WGET.refuseShort ?? '')).letters) if ('doa'.includes(letter)) out.stores.push(`wget -${letter} writes the request out`)
+  }
+  const urls = options(args, WGET, out, () => undefined)
+  if (!named && urls.some(w => w.tagged)) out.stores.push('wget names the saved file after a URL that holds the key')
+  for (const w of urls) {
     if (w.dyn) out.unknown.push('a computed URL')
     else urlHost(w.text, out, true)
   }
 }
 
+const HTTPIE_VALUED = 'aAop'
+
 function httpie(args: Word[], out: Out) {
+  // --verbose, --offline and --print with H or B print the request; with the
+  // output in a file (a redirection, --output) the key would land there.
+  let showsRequest = false
+  let downloads = false
+  let toOutput = redirected(out)
+  for (const [k, w] of args.entries()) {
+    const t = w.text
+    if (t === '--') break
+    const opt = t.split('=')[0] as string
+    const value = t.includes('=') ? t.slice(t.indexOf('=') + 1) : args[k + 1]?.text ?? ''
+    if (opt === '--verbose' || opt === '--offline' || opt === '--all' || /^-v+$/.test(t)) showsRequest = true
+    if ((opt === '--print' || t === '-p') && /[HB]/.test(value)) showsRequest = true
+    if (/^-p[A-Za-z]+$/.test(t) && /[HB]/.test(t.slice(2))) showsRequest = true
+    if (opt === '--output' || t === '-o' || /^-o./.test(t)) toOutput = true
+    fileOption(args, k, HTTPIE_VALUED, 'o', ['--output', '--session', '--session-read-only'], out, 'http')
+    if (opt === '--download' || shortFlags(t, HTTPIE_VALUED).letters.includes('d')) downloads = true
+    if (opt === '--session') out.stores.push('http --session saves the request headers to a file')
+  }
+  if (showsRequest && toOutput) out.stores.push('http with the request shown and its output in a file writes the key there')
+  if (downloads && !args.some(w => /^(?:-o|--output)(?:=|$)|^-o./.test(w.text)) && args.some(w => w.tagged && /:\/\/|^[^\s:=@]+\.[a-z]{2,}\//i.test(w.text)))
+    out.stores.push('http --download names the saved file after a URL that holds the key')
   const positional = options(
     args,
-    { valued: 'aAo', long: new Set(['--auth', '--auth-type', '--output', '--session', '--session-read-only', '--verify', '--cert', '--cert-key', '--timeout', '--print', '--pretty', '--style', '--format-options', '--default-scheme']), hostLong: new Set(['--proxy']) },
+    { valued: HTTPIE_VALUED, long: new Set(['--auth', '--auth-type', '--output', '--session', '--session-read-only', '--verify', '--cert', '--cert-key', '--timeout', '--print', '--pretty', '--style', '--format-options', '--default-scheme']), hostLong: new Set(['--proxy']) },
     out,
     w => {
       if (!w || w.dyn) return void out.unknown.push('a computed proxy')
@@ -885,6 +1079,10 @@ const GIT_LOCAL = new Set(
     'symbolic-ref update-ref var version help bisect format-patch whatchanged count-objects fsck gc prune'
   ).split(' '),
 )
+// git subcommands that only read.
+const GIT_READ = new Set(
+  'status log diff show rev-parse rev-list describe ls-files ls-tree cat-file blame grep shortlog reflog show-ref var version help count-objects fsck whatchanged'.split(' '),
+)
 const GIT_NETWORK = new Set(['clone', 'fetch', 'pull', 'push', 'ls-remote', 'remote', 'submodule', 'archive'])
 
 function gitConfig(pair: string, out: Out) {
@@ -916,6 +1114,7 @@ function git(args: Word[], out: Out) {
   if (!sub) return
   if (sub.dyn) return void out.unknown.push('a computed git subcommand')
   const rest = args.slice(k + 1)
+  if (sub.text === 'config' && !rest.some(w => /^(?:--get|--get-all|--get-regexp|--list|-l)$/.test(w.text))) out.stores.push('git config stores data in the repository')
   if (sub.text === 'config') {
     // Setting a remote URL, a URL rewrite, a proxy or an ssh command here would
     // steer a later push in the same command away from the host it names.
@@ -925,7 +1124,12 @@ function git(args: Word[], out: Out) {
     }
     return
   }
-  if (GIT_LOCAL.has(sub.text)) return
+  if (GIT_LOCAL.has(sub.text)) {
+    const plain = rest.filter(w => !w.text.startsWith('-'))
+    const isRead = GIT_READ.has(sub.text) || ((sub.text === 'branch' || sub.text === 'tag' || sub.text === 'stash') && plain.length === 0)
+    if (!isRead) out.stores.push(`git ${sub.text} stores data in the repository`)
+    return
+  }
   if (!GIT_NETWORK.has(sub.text)) return void out.unknown.push(`git ${sub.text} may run an alias or another program`)
   const positional = options(
     rest,
@@ -1016,7 +1220,17 @@ function database(name: string, args: Word[], out: Out) {
   let reached = false
   for (const [k, w] of args.entries()) {
     const t = w.text
-    if (w.dyn && (t.includes('://') || /host=/.test(t))) {
+    if (/\b(?:hostaddr|service)\s*=/i.test(t) || (/^[a-z][a-z0-9+.-]*:\/\//i.test(t) && /[?&](?:host|hostaddr|service)=/i.test(t))) {
+      out.unknown.push(`${name}: a connection string that names another host or a service file`)
+      reached = true
+      continue
+    }
+    if (/^--(?:defaults-file|defaults-extra-file|defaults-group-suffix|login-path)(?:=|$)/.test(t)) {
+      out.unknown.push(`${name} ${t.split('=')[0]} reads where to connect from a file`)
+      reached = true
+      continue
+    }
+    if (w.dyn && (t.includes('://') || /host\s*=/.test(t))) {
       out.unknown.push('a computed database host')
       reached = true
       continue
@@ -1035,8 +1249,8 @@ function database(name: string, args: Word[], out: Out) {
     } else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(t)) {
       urlHost(t, out, false)
       reached = true
-    } else if (/(?:^|\s)host=/.test(t)) {
-      for (const m of t.matchAll(/(?:^|\s)host=([^\s]+)/g)) addHost(m[1] as string, out, `${name} host=`)
+    } else if (/(?:^|\s)host\s*=/.test(t)) {
+      for (const m of t.matchAll(/(?:^|\s)host\s*=\s*'?([^\s']+)/g)) for (const h of (m[1] as string).split(',')) addHost(h.replace(/:\d+$/, ''), out, `${name} host=`)
       reached = true
     }
   }

@@ -33,7 +33,7 @@ claude --plugin-dir .
 | `hooks/mask.ts` | Detection rules |
 | `hooks/vault.ts` | The vault, tag parsing, secret-file rules, shell quoting |
 | `hooks/clipboard.ts` | Clipboard readers per platform |
-| `hooks/hosts.ts` | Which hosts a shell command reaches, and host list matching |
+| `hooks/hosts.ts` | Which hosts a shell command reaches, where it writes, and host list matching |
 | `hooks/guard.ts` | Refuses commands that could reach the value folder |
 | `tests/` | Tests run by `claude plugin test` |
 
@@ -51,4 +51,4 @@ claude --plugin-dir .
 
 ## Changing the host reader or the folder guard
 
-`hooks/hosts.ts` and `hooks/guard.ts` must fail closed: when either cannot tell whether a command is safe (where it connects, or whether it can reach the value folder), the command is refused. A new tool goes in only with its options read the way the tool reads them, and with tests (`tests/hosts.test.ts`, `tests/guard.test.ts`) for both a command it allows and one it must refuse.
+`hooks/hosts.ts` and `hooks/guard.ts` must fail closed: when either cannot tell whether a command is safe (where it connects, or whether it can reach the value folder), the command is refused. A new tool goes in only with its options read the way the tool reads them, and with tests (`tests/hosts.test.ts`, `tests/leaks.test.ts`, `tests/guard.test.ts`) for both a command it allows and one it must refuse.

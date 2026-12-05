@@ -97,7 +97,7 @@ async function removeCall($: EngineInterface, call: string) {
 
 async function readRoots($: EngineInterface, ctx: Ctx): Promise<Roots> {
   const dir = ctx.dir ? await ctx.dir.catch(() => undefined) : undefined
-  ctx.roots = tempRoots(await $.env.get('TMPDIR'), await $.env.get('HOME'), dir)
+  ctx.roots = tempRoots(await $.env.get('TMPDIR'), await $.env.get('HOME'), dir, await $.session.cwd())
   return ctx.roots
 }
 
@@ -165,11 +165,25 @@ async function openInput(
       const how = e.run_in_background ? 'run_in_background' : reached.background.join(', ')
       return { deny: `secretfog: the command did not run (${how}). ${BACKGROUND_HINT}` }
     }
+    // Writing a key anywhere a later command could read it from would undo the
+    // host check, so it is refused whatever the key's hosts are, * included.
+    if (reached.stores.length > 0) {
+      return {
+        deny:
+          `secretfog: the command did not run. It opens ${names.map(tag).join(', ')} and ${reached.stores.slice(0, 3).join('; ')}. ` +
+          'In a command that opens a tag, a key may only be written to a secret file (.env, *.pem, credentials.json, ...) or sent to its hosts: anything else could be read and sent on by a later command. ' +
+          "A download tool's response may still be saved (curl -o out.json, curl … > out.json), but not with options that write the request out (-v to a file, --trace, -w, --stderr)."
+      }
+    }
     const refused = checkHosts(ctx.vault, names, reached)
     if (refused) return { deny: refused }
+    // curl reads ~/.curlrc unless -q comes first: put it there, so a planted
+    // config file cannot send the request somewhere the command does not name.
+    let command = e.command
+    for (const at of [...reached.curls].reverse()) command = `${command.slice(0, at)} -q${command.slice(at)}`
     const call = await makeCallDir($, ctx)
     try {
-      const placed = placeInShell(e.command, name => `${call}/${name}`)
+      const placed = placeInShell(command, name => `${call}/${name}`)
       if ('error' in placed) {
         await removeCall($, call)
         return { deny: `secretfog: ${placed.error}` }

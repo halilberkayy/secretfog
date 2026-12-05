@@ -26,13 +26,15 @@ const COMPUTED_CD = /(?:^|[\s;&|(])(?:cd|pushd)\s+["']?(?:\$|`)/
 // What lists, searches or copies a folder's contents.
 const LISTING = /(?:^|[\s;&|(`])(?:ls|find|fd|tree|du|tar|zip|7z|rsync|cp|scp|grep|egrep|rg|ag|ack|stat|cat|head|tail|xargs)(?=\s|$)|[*?[]/
 
-export type Roots = { temp: string[]; home?: string }
+// `cwd`: the session's current folder, which a cd in an earlier command may
+// have moved; relative paths are read from there.
+export type Roots = { temp: string[]; home?: string; cwd?: string }
 
 const clean = (path: string) => normalize(path.replace(/\/+$/, '') || '/')
 
 // The temp folders a value file may sit in, with the names macOS also gives
 // them (/var is /private/var, /tmp is /private/tmp).
-export function tempRoots(tmpdir: string | undefined, home: string | undefined, dir?: string): Roots {
+export function tempRoots(tmpdir: string | undefined, home: string | undefined, dir?: string, cwd?: string): Roots {
   const temp = new Set(['/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp'])
   const parent = dir ? dir.replace(/\/[^/]+$/, '') : undefined
   for (const raw of [tmpdir, parent]) {
@@ -42,7 +44,10 @@ export function tempRoots(tmpdir: string | undefined, home: string | undefined, 
     if (t.startsWith('/private/')) temp.add(t.slice('/private'.length))
     else if (/^\/(?:var|tmp|etc)(?:\/|$)/.test(t)) temp.add(`/private${t}`)
   }
-  return home && home.startsWith('/') ? { temp: [...temp], home: clean(home) } : { temp: [...temp] }
+  const roots: Roots = { temp: [...temp] }
+  if (home && home.startsWith('/')) roots.home = clean(home)
+  if (cwd && cwd.startsWith('/')) roots.cwd = clean(cwd)
+  return roots
 }
 
 // /a/./b/../c → /a/c
@@ -92,6 +97,18 @@ export function touchesVault(command: string, roots: Roots): string | null {
   if (roots.home) text = text.replace(HOME_VAR, roots.home).replace(/(^|[\s=:'"(])~(?=\/|\s|$)/g, `$1${roots.home}`)
 
   const near = guarded(roots)
+  // The session sits in the temp folder or one above it: a bare ls, grep -r .
+  // or a script listing its own folder reads it with no path to check. Only a
+  // plain cd to a folder outside it may run.
+  if (roots.cwd && near.has(roots.cwd)) {
+    const to = /^\s*cd(?:\s+(["']?)(\/[^\s"';&|<>`$*?[]*|~[^\s"';&|<>`$*?[]*)\1)?\s*$/.exec(text)
+    // cd alone goes home; ~ is home.
+    const target = (to?.[2] ?? '~').replace(/^~(?=\/|$)/, roots.home ?? '~')
+    if (!to || !target.startsWith('/') || pathReason(target, near)) {
+      return `runs in ${roots.cwd}, the temp folder that holds secretfog's value files or a folder above it; cd into the project first`
+    }
+    return null
+  }
   const tokens = text
     .replace(/\\(.)/g, '$1')
     .replace(/['"]/g, '')
@@ -105,7 +122,13 @@ export function touchesVault(command: string, roots: Roots): string | null {
     if (token.startsWith('/')) {
       const why = pathReason(token.replace(/\/{2,}/g, '/'), near)
       if (why) return why
-    } else if (climbed && (GLOB.test(token) || token.includes('/'))) {
+    } else if (roots.cwd && (GLOB.test(token) || token.includes('/') || token === '..')) {
+      // A relative path, read from the folder the session is in now.
+      const why = pathReason(`${roots.cwd}/${token}`, near)
+      if (why) return `reads from ${roots.cwd}: it ${why}`
+    }
+    if (token.startsWith('/')) continue
+    if (climbed && (GLOB.test(token) || token.includes('/'))) {
       const why = pathReason(`/${token.replace(/^(?:\.\.\/)+/, '')}`, near)
       if (why) return `climbs out of the working folder and ${why}`
     } else if (/(?:^|\/)\.\.\//.test(token) && GLOB.test(token)) {
