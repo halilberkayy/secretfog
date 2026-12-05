@@ -219,6 +219,8 @@ Once a value is in the vault, it is replaced by its tag wherever it shows up aga
 
 ## Security model: what it hides and what it does not guarantee
 
+The host check is a best-effort reader of command text: a determined attacker who controls the command text may find a gap in how it parses a command, and reports of one are welcome through [private vulnerability reporting](https://github.com/halilberkayy/secretfog/security/advisories/new).
+
 **What secretfog does:**
 
 - A detected value is replaced by its tag before the prompt is stored or sent, and in every tool result, attachment and hook message before the model reads it. The transcript on disk holds the tag.
