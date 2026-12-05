@@ -77,7 +77,7 @@ const PUBLIC_NAME = /^(NEXT_PUBLIC_|NUXT_PUBLIC_|EXPO_PUBLIC_|REACT_APP_|VITE_|P
 const NOT_A_VALUE = /^(?:[[\]{}(),;]+|[A-Za-z_$][A-Za-z_$]*(?:\.[A-Za-z_$][\w$]*)+(?:\(.*\))?)$/
 const IS_URL = /^[a-z][a-z0-9+.-]*:\/\//i
 const PLACEHOLDER =
-  /^(|\.{3}|x{3,}|\*+|<.*>|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|your[-_].*|changeme|change[-_]me|example|placeholder|test|todo|null|none|undefined|true|false|\d{1,5})$/i
+  /^(|\.{3}|x{3,}|\*+|<.*>|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|your[-_].*|changeme|change[-_]me|example|placeholder|test|todo|password|pass|passwd|pwd|pw|secret|null|none|undefined|true|false|\d{1,5})$/i
 const CODE_REF = /^(?:process\.env|import\.meta\.env|os\.environ|Deno\.env)\b/
 
 // In a prompt only: NAME=value or NAME: value anywhere on a line, for keys

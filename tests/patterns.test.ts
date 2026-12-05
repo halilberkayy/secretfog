@@ -70,6 +70,17 @@ test('a password in a URL is hidden, the user and host stay', () => {
   }
 })
 
+test('a placeholder in a URL from the docs stays as it is and is not vaulted', () => {
+  // `user:pass` + `word@host` is the usual example in READMEs. Vaulting it would then mask that
+  // common word everywhere for the rest of the session.
+  for (const pw of ['pass' + 'word', 'pass', 'secret', 'changeme', '<' + 'pass' + 'word>', '${DB_PASS}']) {
+    const vault = new Vault()
+    const text = `postgres://user:${pw}@localhost:5432/app`
+    expect(mask(text, vault).text).toBe(text)
+    expect(vault.names().length).toBe(0)
+  }
+})
+
 test('an Authorization header value is hidden as BEARER_TOKEN', () => {
   const token = body(32)
   for (const kind of ['Bearer', 'Basic', 'Token']) {

@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.3] - 2026-12-05
+
+### Fixed
+
+- A placeholder credential in a URL (`postgres://user:password@localhost`, the usual README example) is no longer vaulted. Once vaulted, the common word `password` was masked in every later tool result of the session. Generic words (`password`, `pass`, `passwd`, `pwd`, `pw`, `secret`) now count as placeholders everywhere placeholders are checked.
+
+### Added
+
+- Project website with an FAQ at https://halilberkayy.github.io/secretfog/, a code of conduct, a pull request template and Dependabot updates for GitHub Actions.
+
 ## [1.1.2] - 2026-12-05
 
 ### Security
@@ -77,6 +87,7 @@ First public release.
 - The Turkish tag of earlier private versions still opens.
 - Test suite (67 tests) run by `claude plugin test`, and CI on Ubuntu and macOS.
 
+[1.1.3]: https://github.com/halilberkayy/secretfog/releases/tag/v1.1.3
 [1.1.2]: https://github.com/halilberkayy/secretfog/releases/tag/v1.1.2
 [1.1.1]: https://github.com/halilberkayy/secretfog/releases/tag/v1.1.1
 [1.1.0]: https://github.com/halilberkayy/secretfog/releases/tag/v1.1.0

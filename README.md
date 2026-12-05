@@ -1,10 +1,16 @@
 # secretfog
 
+[![secretfog: keep API keys out of Claude's context](docs/social-preview.png)](https://halilberkayy.github.io/secretfog/)
+
+[![CI](https://github.com/halilberkayy/secretfog/actions/workflows/ci.yml/badge.svg)](https://github.com/halilberkayy/secretfog/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) ![Claude Code plugin](https://img.shields.io/badge/Claude%20Code-plugin-8fdcc0.svg)
+
 Keep API keys out of Claude's context: secrets become tags the model can use but never read.
 
 secretfog is a mod for [Claude Code](https://claude.com/claude-code). When a key shows up in your prompt, in a file Claude reads or in a command's output, secretfog moves the value into a vault that lives only in memory for the session and puts a tag such as `«secret:ANTHROPIC_API_KEY»` where the value was. Claude works with the tag. Just before a command runs, secretfog swaps the tag for the real value, so `curl`, `vercel env add` or a `.env` file get the key while the model, the screen and the saved transcript only ever hold the tag.
 
 Each key is also bound to the hosts it may be sent to. An Anthropic key opens only in a command that talks to `api.anthropic.com`, so a prompt injection in a page Claude reads cannot get it sent anywhere else.
+
+Website and FAQ: [halilberkayy.github.io/secretfog](https://halilberkayy.github.io/secretfog/). Works as a secret scanner and redaction layer for Claude Code prompts, file reads and command output, with per-key host allow-lists against prompt-injection exfiltration.
 
 ## Before and after
 
@@ -263,6 +269,10 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 ## Compatibility note
 
 Earlier, private versions of this mod used a Turkish tag. That tag still opens, so `.env` lines and notes written with it keep working; new tags are always `«secret:NAME»`.
+
+## Contributing
+
+Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md); report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 

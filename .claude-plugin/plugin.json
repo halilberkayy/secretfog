@@ -1,11 +1,11 @@
 {
   "name": "secretfog",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "description": "Keep API keys out of Claude's context: secrets become tags the model can use but never read.",
   "author": { "name": "Halil Berkay Şahin" },
-  "homepage": "https://github.com/halilberkayy/secretfog",
+  "homepage": "https://halilberkayy.github.io/secretfog/",
   "repository": "https://github.com/halilberkayy/secretfog",
   "license": "MIT",
-  "keywords": ["secrets", "security", "api-keys", "redaction", "claude-code"],
+  "keywords": ["secrets", "security", "api-keys", "redaction", "secret-masking", "prompt-injection", "claude-code", "claude-code-plugin", "ai-safety"],
   "types": "./types/index.d.ts"
 }
