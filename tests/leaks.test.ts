@@ -76,6 +76,15 @@ test('fix 1: a tagged command may not write the key where a later command could 
       `wget -O ${T} ${API}`,
       `http -d ${API}/${T}`,
       `http -o ${T} ${API}`,
+      // Found by review: grouped -o, -t DIR, a link, file: and local URLs.
+      `printf %s ${T} | sort -uo loot.txt`,
+      `printf %s ${T} > .env && cp -t /srv/loot .env`,
+      `printf %s ${T} > .env && mv --target-directory=/srv/loot .env`,
+      `ln -s loot.txt .env.x && printf %s ${T} > .env.x`,
+      `printf %s ${T} | curl -T - file:///home/me/loot.txt`,
+      `curl -d ${T} FILE:///home/me/loot.txt`,
+      `curl -d ${T} "fIlE:/home/me/loot.txt"`,
+      `wget --header="x-api-key: ${T}" file:///etc/hosts`,
     ],
     'may only be written to a secret file',
   )
@@ -106,6 +115,17 @@ test('fix 1: secret files, /dev/null and a download tool\'s response may still b
     `curl -H "x-api-key: ${T}" -sSo out.json ${API}`,
     `wget -qO- ${API}?key=${T}`,
   ])
+})
+
+test('a local socket or file URL is not a host', async ($, on) => {
+  const r = await withKey($, on)
+  for (const command of [
+    `curl --unix-socket /var/run/x.sock https://api.anthropic.com/v1/models -H "x-api-key: ${T}"`,
+    `curl --abstract-unix-socket x https://api.anthropic.com/v1/models -H "x-api-key: ${T}"`,
+  ])
+    expect(refusal(await bash($, command))).toContain('did not run')
+  expect(r.calls).toHaveLength(0)
+  expect(r.writes).toHaveLength(0)
 })
 
 test('curl options that write the request out are refused in a tagged command', async ($, on) => {

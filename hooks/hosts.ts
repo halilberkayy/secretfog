@@ -85,10 +85,12 @@ function authorityHost(authority: string): string {
 
 // A URL with a scheme, or (for tools that take one) a bare host[:port][/path].
 function urlHost(text: string, out: Out, allowBare: boolean) {
+  // file: reads or writes a local file (curl -T - file:///x writes stdin there).
+  if (/^file:/i.test(text)) return void out.stores.push(`${text} is a local file, not a host`)
   const m = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]*)/i.exec(text)
   if (m) {
     const scheme = (m[1] as string).toLowerCase()
-    if (scheme === 'file' || scheme === 'unix') return
+    if (scheme === 'unix') return void out.unknown.push(`${text} is a local socket, which may pass the data on`)
     addHost(authorityHost(m[2] as string), out, text)
     return
   }
@@ -640,11 +642,18 @@ function writes(name: string, args: Word[], out: Out): boolean {
     case 'tee':
       for (const w of plain) store(w, out, 'tee')
       return true
+    case 'ln':
+      // A link would let a secret file's name point at any file.
+      out.stores.push('ln could point a secret file name at another file')
+      return true
     case 'cp':
     case 'mv':
-    case 'ln':
     case 'install':
       for (const w of plain) if (w.tagged) out.stores.push(`${name} names a file after the key`)
+      // -t DIR: the target is not the last word.
+      if (args.some(w => /^--target-directory(?:=|$)/.test(w.text) || shortFlags(w.text, 'tSmogb').letters.includes('t'))) {
+        out.stores.push(`${name} -t writes into a folder named by an option`)
+      }
       store(plain[plain.length - 1], out, name)
       return true
     case 'touch':
@@ -653,9 +662,12 @@ function writes(name: string, args: Word[], out: Out): boolean {
       return true
     case 'sort':
       for (const [k, w] of args.entries()) {
-        if (w.text === '-o' || w.text === '--output') store(args[k + 1], out, 'sort -o')
+        if (w.text === '--output') store(args[k + 1], out, 'sort -o')
         else if (/^--output=/.test(w.text)) store({ ...w, text: w.text.slice(9) }, out, 'sort -o')
-        else if (/^-o./.test(w.text)) store({ ...w, text: w.text.slice(2) }, out, 'sort -o')
+        else {
+          const { letters, rest } = shortFlags(w.text, 'koStT')
+          if (letters.endsWith('o')) store(rest ? { ...w, text: rest } : args[k + 1], out, 'sort -o')
+        }
       }
       return true
     case 'uniq':
@@ -880,7 +892,7 @@ const CURL: OptionTable = {
   hostLong: new Set(['--url', '--proxy', '--preproxy', '--socks4', '--socks4a', '--socks5', '--socks5-hostname', '--doh-url']),
   refuseShort: 'K',
   // --location-trusted sends credentials on to wherever a redirect points.
-  refuseLong: new Set(['--config', '--connect-to', '--resolve', '--location-trusted']),
+  refuseLong: new Set(['--config', '--connect-to', '--resolve', '--location-trusted', '--unix-socket', '--abstract-unix-socket']),
 }
 
 // Options that write the request itself (its headers, the key among them, or
