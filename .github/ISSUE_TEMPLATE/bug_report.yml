@@ -1,0 +1,42 @@
+name: Bug report
+description: Something secretfog did wrong, or a secret it missed
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never paste a real key, token or password here, not even a revoked one.** Describe its format instead (for example "a 40-character token starting with `abc_`"), or make a fake value of the same shape.
+        To report a way to leak a secret past the mask on purpose, use a private security advisory instead: see SECURITY.md.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what secretfog did instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: A prompt, command or file content (with fake values) that shows the problem.
+    validations:
+      required: true
+  - type: input
+    id: claude-version
+    attributes:
+      label: Claude Code version
+      description: Output of `claude --version`.
+    validations:
+      required: true
+  - type: input
+    id: secretfog-version
+    attributes:
+      label: secretfog version
+      description: From `/plugin` or `.claude-plugin/plugin.json`.
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options: [macOS, Linux, Windows (WSL), Windows (native), Other]
+    validations:
+      required: true

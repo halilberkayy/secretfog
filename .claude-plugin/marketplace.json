@@ -1,0 +1,12 @@
+{
+  "name": "secretfog",
+  "owner": { "name": "Halil Berkay Şahin" },
+  "metadata": { "description": "secretfog: keep API keys out of Claude's context" },
+  "plugins": [
+    {
+      "name": "secretfog",
+      "source": "./",
+      "description": "Keep API keys out of Claude's context: secrets become tags the model can use but never read."
+    }
+  ]
+}

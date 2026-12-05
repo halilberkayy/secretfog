@@ -1,0 +1,22 @@
+name: Feature request or new key format
+description: Ask for a new key type to detect, or a change in behaviour
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: "**Never paste a real key.** For a new key format, link the provider's documentation of its prefix and length, and give a fake example."
+  - type: textarea
+    id: what
+    attributes:
+      label: What you would like
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: The situation where you need it.
+  - type: input
+    id: docs
+    attributes:
+      label: Provider documentation (for a new key format)
