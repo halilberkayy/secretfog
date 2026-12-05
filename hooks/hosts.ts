@@ -359,6 +359,8 @@ function scan(src: string, depth: number, out: Out, base = 0): void {
           } else {
             w.text += DYN
             w.dyn = true
+            // "$@", "${a[@]}" and "${!p@}" are several words even in quotes.
+            if (/^\$(?:@|\{[^}]*@[^}]*\})/.test(src.slice(j, after))) w.splits = true
             j = after
           }
         } else if (d === '`') {
